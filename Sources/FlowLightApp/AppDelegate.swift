@@ -33,6 +33,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        ScreenPermissionDiagnostics.log(
+            "launch version=\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") bundle=\(Bundle.main.bundlePath) preflight=\(CGPreflightScreenCaptureAccess())")
         settings = AppSettings.load(from: settingsURL)
         buildMenu()
 
@@ -114,9 +116,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if ProcessInfo.processInfo.environment["FL_REQUEST_SCREEN"] != nil {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
                 guard let self, !ScreenCaptureSource.hasPermission(),
-                      !WindowCaptureSource.hasPermission() else { return }
+                      !WindowCaptureSource.hasPermission() else {
+                    ScreenPermissionDiagnostics.log("FL_REQUEST_SCREEN: already permitted, skip request")
+                    return
+                }
                 self.didRequestScreenPermission = true
-                _ = CGRequestScreenCaptureAccess()
+                WindowCaptureSource.requestAccessOnce()
             }
         }
         // FR-15：摄像头权限被拒时给引导
@@ -272,12 +277,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @discardableResult
     private func ensureScreenPermission() -> Bool {
         if ScreenCaptureSource.hasPermission() || WindowCaptureSource.hasPermission() || windowPermission {
+            ScreenPermissionDiagnostics.log("ensureScreenPermission: permitted (windowPermission=\(windowPermission)), no alert")
             return true
         }
+        ScreenPermissionDiagnostics.log("ensureScreenPermission: NOT permitted, showing guidance alert")
         // 每启动只发一次系统权限请求，后续点击不再反复弹系统窗（引导弹窗仍可看）。
         if !didRequestScreenPermission {
             didRequestScreenPermission = true
-            _ = CGRequestScreenCaptureAccess()
+            WindowCaptureSource.requestAccessOnce()
         }
         let a = NSAlert()
         a.messageText = "需要屏幕录制权限"

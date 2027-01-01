@@ -53,7 +53,8 @@ public final class ScreenCaptureSource: NSObject, CaptureSource, SCStreamOutput,
 
     public func start(format: VideoFormat) throws {
         guard Self.hasPermission() else {
-            _ = CGRequestScreenCaptureAccess()
+            ScreenPermissionDiagnostics.log("ScreenCaptureSource.start: no permission")
+            WindowCaptureSource.requestAccessOnce()
             throw FLError.permissionDenied("屏幕录制")
         }
         let w = format.width, h = format.height
