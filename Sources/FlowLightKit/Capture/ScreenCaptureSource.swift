@@ -44,10 +44,15 @@ public final class ScreenCaptureSource: NSObject, CaptureSource, SCStreamOutput,
         }
     }
 
-    public static func hasPermission() -> Bool { CGPreflightScreenCaptureAccess() }
+    /// 屏幕录制权限真值：preflight 或窗口标题信号（WindowCaptureSource.fetchWindows
+    /// 用其他应用窗口标题确认过）。运行中授权时 preflight 缓存旧 false，靠标题信号兜底，
+    /// 与窗口源口径一致，避免已授权仍误报再请求。
+    public static func hasPermission() -> Bool {
+        CGPreflightScreenCaptureAccess() || WindowCaptureSource.hasPermission()
+    }
 
     public func start(format: VideoFormat) throws {
-        guard CGPreflightScreenCaptureAccess() else {
+        guard Self.hasPermission() else {
             _ = CGRequestScreenCaptureAccess()
             throw FLError.permissionDenied("屏幕录制")
         }

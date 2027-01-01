@@ -18,6 +18,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var displays: [SCDisplay] = []
     private var windows: [SCWindow] = []
     private var windowPermission = true
+    private var didRequestScreenPermission = false
     private var refreshingWindows = false
     private var lastWindowItem: SourceItem?
     private var smokeWindowSelectDone = false
@@ -108,9 +109,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // 窗口源：枚举软件窗口 → 源列表「窗口」组；源中断（窗口关闭等）时刷新列表
         coordinator.onSourceEvent = { [weak self] _ in self?.refreshWindows() }
         refreshWindows()
-        // 首次打包授权：FL_REQUEST_SCREEN=1 启动即触发系统屏幕录制权限请求（登记到隐私列表）
+        // 首次打包授权：FL_REQUEST_SCREEN=1 启动触发系统屏幕录制权限请求（登记到隐私列表）。
+        // 仅未授权时请求：已授权（preflight 或窗口标题真值）不再请求，避免反复弹系统窗。
         if ProcessInfo.processInfo.environment["FL_REQUEST_SCREEN"] != nil {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { _ = CGRequestScreenCaptureAccess() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                guard let self, !ScreenCaptureSource.hasPermission(),
+                      !WindowCaptureSource.hasPermission() else { return }
+                self.didRequestScreenPermission = true
+                _ = CGRequestScreenCaptureAccess()
+            }
         }
         // FR-15：摄像头权限被拒时给引导
         if !UVCCaptureSource.discover().isEmpty, AVCaptureDevice.authorizationStatus(for: .video) == .denied {
@@ -267,15 +274,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if ScreenCaptureSource.hasPermission() || WindowCaptureSource.hasPermission() || windowPermission {
             return true
         }
-        _ = CGRequestScreenCaptureAccess()
+        // 每启动只发一次系统权限请求，后续点击不再反复弹系统窗（引导弹窗仍可看）。
+        if !didRequestScreenPermission {
+            didRequestScreenPermission = true
+            _ = CGRequestScreenCaptureAccess()
+        }
         let a = NSAlert()
         a.messageText = "需要屏幕录制权限"
-        a.informativeText = "屏幕源和窗口源都需要「屏幕录制」权限。请在 系统设置 → 隐私与安全性 → 屏幕与系统音频录制 中允许 FlowLight。授权后窗口列表会自动刷新；如果已经允许仍提示，请退出并重新打开 FlowLight。"
+        a.informativeText = "屏幕源和窗口源都需要「屏幕录制」权限。请在 系统设置 → 隐私与安全性 → 屏幕与系统音频录制 中允许 FlowLight。授权后窗口列表会自动刷新；如果已经允许仍提示，授权对已运行进程不生效，请退出并重新打开 FlowLight。"
         a.addButton(withTitle: "打开系统设置")
+        a.addButton(withTitle: "退出并重新打开")
         a.addButton(withTitle: "稍后")
-        if a.runModal() == .alertFirstButtonReturn,
+        let resp = a.runModal()
+        if resp == .alertFirstButtonReturn,
            let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
             NSWorkspace.shared.open(url)
+        } else if resp == .alertSecondButtonReturn {
+            // 一键重启：新进程才能认运行中刚授的屏幕录制权限。
+            let task = Process()
+            task.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+            task.arguments = ["-n", Bundle.main.bundlePath]
+            try? task.run()
+            NSApp.terminate(nil)
         }
         refreshWindows()
         return ScreenCaptureSource.hasPermission() || WindowCaptureSource.hasPermission()
