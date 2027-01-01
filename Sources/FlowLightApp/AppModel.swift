@@ -4,12 +4,14 @@ import SwiftUI
 enum SourceKind {
     case capture   // HDMI 采集卡（UVC）
     case screen    // ScreenCaptureKit 屏幕源
+    case window    // ScreenCaptureKit 窗口源（单个软件窗口）
     case test      // 测试图案
 
     var groupTitle: String {
         switch self {
         case .capture: return "采集卡"
         case .screen: return "屏幕"
+        case .window: return "窗口"
         case .test: return "测试图案"
         }
     }
@@ -18,6 +20,7 @@ enum SourceKind {
         switch self {
         case .capture: return "cable.connector"
         case .screen: return "display"
+        case .window: return "macwindow"
         case .test: return "square.grid.3x3"
         }
     }

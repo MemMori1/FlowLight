@@ -10,7 +10,7 @@
 
 meta:
   project: FlowLight（流光）— Mac 实时采集 · 插帧 · 超分 · 录制
-  updated_at: "2027-01-01T21:00:00+08:00"
+  updated_at: "2027-01-01T23:50:00+08:00"
   updated_by: 缪 / Muse（接手轮次；此前 lead DeepSeek Harness）
   workspace: /Volumes/其它/streaming
   code_root: /Volumes/其它/streaming/FlowLight
@@ -334,6 +334,17 @@ changelog:
       - "实测 HDR 1080p30：入30/出59fps，插帧 802/810 对，p50 10.0ms，丢1，重复0；SDR 出59。46 tests 全过。备份 Sources.bak-present-20270101-2324"
       - "注意：一轮冒烟启动丢帧尖峰触发 watchdog 降级直通（重跑正常），watchdog 启动敏感性待观察"
 
+  - date: "2027-01-01"
+    summary: "窗口源：选单个软件窗口单独插帧（ScreenCaptureKit desktopIndependentWindow）"
+    items:
+      - "新增 WindowCaptureSource（CaptureKind.window 已预留）：SCShareableContent 枚举窗口，过滤自身进程/桌面窗口/<200x120pt 小窗，按面积排序；SCContentFilter(desktopIndependentWindow:) 采集，名义 30fps 走插帧 30→60，NV12，scalesToFit 适配窗口缩放"
+      - "帧状态处理：idle 不重复提交；blank/suspended/stopped/didStopWithError → interrupted 事件。PipelineCoordinator 接 onEvent → HUD notice 提示 + 保留最后一帧不黑屏 + 回调刷新源列表；选中窗口关闭时源列表保留已关闭占位项"
+      - "源列表新增窗口组（应用名 · 窗口标题 + 尺寸），菜单同步；启动/回前台/每20秒/源中断时刷新枚举；无屏幕录制权限时窗口组显示授权占位项，点击请求权限+引导弹窗（ensureScreenPermission 与屏幕源共用）"
+      - "调试钩子 FL_LIST_WINDOWS=1 打枚举日志，FL_SELECT_WINDOW=first|<关键词> 自动选窗口冒烟"
+      - "验证：build 成功仅既有警告；51 tests 全过（新增 WindowSourceFilterTests 5 个：过滤自身/小窗/离屏/无应用、偶数尺寸、4K 钳制）"
+      - "未验证：本机 debug 二进制 ad-hoc 签名无屏幕录制权限，冒烟枚举 count=0 permission=no（权限提示路径生效）；窗口真采集/插帧读数待用户在系统设置授权后选窗口确认。ad-hoc 签名每次构建 hash 变，TCC 授权可能失效，稳定签名（P5）后解决"
+      - "备份 Sources.bak-window-20270101-2346；UI 影院黑重做按用户要求暂停，本轮未动 UI 布局"
+
 next:
   - { id: 1, prio: P1, item: "落盘缪的修改并构建验证：先清外接盘空间+点审批 → swift build/test → FL_TEST_FORMAT=hdr + FL_WINDOW=2560x1440 跑 HDR 线性超分，人工确认观感（高光/参考白/切源不黑屏）" }
   - { id: 2, prio: P1, item: "无纹理纯色物体的遮挡（光流固有短板）：确认接受，或加静态物体兜底" }
@@ -346,5 +357,5 @@ files_hint:
   kit: "Sources/FlowLightKit/{Core,Scheduling,Capability,Capture,Interpolation,Upscaling,Audio,Recording,Settings,Diagnostics}"
   app: "Sources/FlowLightApp/{AppDelegate,AppModel,RootView,MetalPreviewView,PipelineCoordinator,HUDView,ShaderSource,main}"
   bench: "Sources/FlowLightBench/main.swift"
-  tests: "Tests/FlowLightTests（46）"
+  tests: "Tests/FlowLightTests（51）"
   docs_scripts: ".build/md2docx.py（md → docx 排版脚本，用 --scratch 方式跑 python）"

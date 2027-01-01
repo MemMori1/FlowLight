@@ -79,7 +79,7 @@ struct RootView: View {
             }
 
             List(selection: $model.selectedID) {
-                ForEach([SourceKind.capture, .screen, .test], id: \.groupTitle) { kind in
+                ForEach([SourceKind.capture, .screen, .window, .test], id: \.groupTitle) { kind in
                     let items = model.sources(of: kind)
                     if !items.isEmpty {
                         Section(kind.groupTitle) {

@@ -16,6 +16,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var ticks = 0
     private var sourceMenu: NSMenu!
     private var displays: [SCDisplay] = []
+    private var windows: [SCWindow] = []
+    private var windowPermission = true
+    private var lastWindowItem: SourceItem?
+    private var smokeWindowSelectDone = false
     private var lastCapabilityJSON: Data?
     private var pipWindow: NSWindow?
     private var settings = AppSettings.default
@@ -97,6 +101,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.rebuildSourceMenu()
             self?.buildSources()
         }
+        // 窗口源：枚举软件窗口 → 源列表「窗口」组；源中断（窗口关闭等）时刷新列表
+        coordinator.onSourceEvent = { [weak self] _ in self?.refreshWindows() }
+        refreshWindows()
         // FR-15：摄像头权限被拒时给引导
         if !UVCCaptureSource.discover().isEmpty, AVCaptureDevice.authorizationStatus(for: .video) == .denied {
             let a = NSAlert()
@@ -190,6 +197,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         else if id.hasPrefix("screen:") {
             let did = UInt32(id.dropFirst("screen:".count)) ?? 0
             if let d = displays.first(where: { $0.displayID == did }) { selectDisplay(display: d) }
+        } else if id == "window:permission" {
+            _ = ensureScreenPermission()
+            refreshWindows()
+        } else if id.hasPrefix("window:") {
+            let wid = UInt32(id.dropFirst("window:".count)) ?? 0
+            if let w = windows.first(where: { $0.windowID == wid }) { selectWindow(window: w) }
         } else if id.hasPrefix("uvc:") {
             let uid = String(id.dropFirst("uvc:".count))
             if let d = UVCCaptureSource.discover().first(where: { $0.uniqueID == uid }) { coordinator.selectDevice(d) }
@@ -208,6 +221,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }?.localizedName ?? "显示器 \(d.displayID)"
             items.append(SourceItem(id: "screen:\(d.displayID)", title: "屏幕 · \(name)", subtitle: "ScreenCaptureKit", kind: .screen))
         }
+        if !windowPermission {
+            items.append(SourceItem(id: "window:permission", title: "窗口源需要屏幕录制权限",
+                                    subtitle: "点此授权后显示软件窗口", kind: .window))
+        } else {
+            for w in windows {
+                let app = w.owningApplication?.applicationName ?? "未知应用"
+                let title = (w.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let name = title.isEmpty || title == app ? app : "\(app) · \(title)"
+                let item = SourceItem(id: "window:\(w.windowID)", title: name,
+                                      subtitle: "窗口 · \(Int(w.frame.width))×\(Int(w.frame.height))",
+                                      kind: .window)
+                items.append(item)
+                if item.id == selectedSourceID { lastWindowItem = item }
+            }
+            // 选中的窗口已关闭：保留占位项，选中态不丢、提示明确（预览保留最后一帧）
+            if selectedSourceID.hasPrefix("window:"), selectedSourceID != "window:permission",
+               !items.contains(where: { $0.id == selectedSourceID }), let last = lastWindowItem {
+                items.append(SourceItem(id: last.id, title: last.title,
+                                        subtitle: "窗口已关闭 · 选其他源继续", kind: .window))
+            }
+        }
         items.append(SourceItem(id: "test:1080", title: "测试图案 1080p30", subtitle: "NV12 · LLFI 2×", kind: .test))
         items.append(SourceItem(id: "test:720", title: "测试图案 720p30", subtitle: "NV12 · MetalFX 放大", kind: .test))
         items.append(SourceItem(id: "test:4k", title: "测试图案 4K30", subtitle: "NV12 · MetalFlow 2×", kind: .test))
@@ -219,16 +253,67 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// 屏幕录制权限：无权限时请求 + 引导弹窗，返回是否有权限。
+    @discardableResult
+    private func ensureScreenPermission() -> Bool {
+        if ScreenCaptureSource.hasPermission() { return true }
+        _ = CGRequestScreenCaptureAccess()
+        let a = NSAlert()
+        a.messageText = "需要屏幕录制权限"
+        a.informativeText = "屏幕源和窗口源都需要「屏幕录制」权限。请在 系统设置 → 隐私与安全性 → 屏幕录制 中允许 FlowLight，然后重试。"
+        a.runModal()
+        return ScreenCaptureSource.hasPermission()
+    }
+
     private func selectDisplay(display d: SCDisplay) {
-        if !ScreenCaptureSource.hasPermission() {
-            _ = CGRequestScreenCaptureAccess()
-            let a = NSAlert()
-            a.messageText = "需要屏幕录制权限"
-            a.informativeText = "请在 系统设置 → 隐私与安全性 → 屏幕录制 中允许 FlowLight，然后重试。"
-            a.runModal()
-            return
-        }
+        guard ensureScreenPermission() else { return }
         coordinator.selectDisplay(d)
+    }
+
+    private func selectWindow(window w: SCWindow) {
+        guard ensureScreenPermission() else { return }
+        coordinator.selectWindow(w)
+    }
+
+    /// 刷新窗口源列表（启动 / 回到前台 / 每 20 秒 / 源中断时）。
+    private func refreshWindows() {
+        WindowCaptureSource.fetchWindows { [weak self] ws, permitted in
+            guard let self else { return }
+            self.windows = ws
+            self.windowPermission = permitted
+            self.rebuildSourceMenu()
+            self.buildSources()
+            self.smokeSelectWindowIfNeeded()
+        }
+    }
+
+    /// 调试钩子：FL_LIST_WINDOWS=1 只打枚举日志；FL_SELECT_WINDOW=first|<关键词> 启动后自动选窗口源冒烟。
+    private func smokeSelectWindowIfNeeded() {
+        let env = ProcessInfo.processInfo.environment
+        guard env["FL_LIST_WINDOWS"] != nil || env["FL_SELECT_WINDOW"] != nil else { return }
+        NSLog("FlowLight: window enum count=%d permission=%@", windows.count, windowPermission ? "yes" : "no")
+        for w in windows {
+            NSLog("FlowLight: window candidate id=%u app=%@ title=%@ %dx%d", w.windowID,
+                  w.owningApplication?.applicationName ?? "?", w.title ?? "",
+                  Int(w.frame.width), Int(w.frame.height))
+        }
+        guard let spec = env["FL_SELECT_WINDOW"], !smokeWindowSelectDone else { return }
+        smokeWindowSelectDone = true
+        let target = spec == "first" ? windows.first : windows.first {
+            let app = $0.owningApplication?.applicationName ?? ""
+            return app.localizedCaseInsensitiveContains(spec)
+                || ($0.title ?? "").localizedCaseInsensitiveContains(spec)
+        }
+        if let target {
+            NSLog("FlowLight: FL_SELECT_WINDOW → window:%u", target.windowID)
+            model.selectedID = "window:\(target.windowID)"
+        } else {
+            NSLog("FlowLight: FL_SELECT_WINDOW no match for %@", spec)
+        }
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        refreshWindows()
     }
 
     // MARK: - 定时刷新 HUD
@@ -242,6 +327,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.hdrChain = preview.hdrChainLabel
         ticks += 1
         if ticks % 2 == 0 { coordinator.watchdogTick() }   // FR-06 每秒一次
+        if ticks % 40 == 0 { refreshWindows() }            // 窗口列表每 20 秒刷新（新开的软件窗口自动出现）
         if ticks % 4 == 0 {
             NSLog("FlowLight: %@", text.replacingOccurrences(of: "\n", with: " | "))
         }
@@ -418,6 +504,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             sourceMenu.addItem(item)
         }
         if !displays.isEmpty { sourceMenu.addItem(.separator()) }
+        if !windowPermission {
+            let item = NSMenuItem(title: "窗口源需要屏幕录制权限…", action: #selector(selectWindowPermission), keyEquivalent: "")
+            item.target = self
+            sourceMenu.addItem(item)
+            sourceMenu.addItem(.separator())
+        } else if !windows.isEmpty {
+            for w in windows.prefix(24) {
+                let app = w.owningApplication?.applicationName ?? "未知应用"
+                let title = (w.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let name = title.isEmpty || title == app ? app : "\(app) · \(title)"
+                let item = NSMenuItem(title: "窗口 · \(name)", action: #selector(selectWindowMenu(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = w
+                sourceMenu.addItem(item)
+            }
+            sourceMenu.addItem(.separator())
+        }
         let t1 = NSMenuItem(title: "测试图案 1080p30", action: #selector(selectTest1080), keyEquivalent: "")
         t1.target = self
         sourceMenu.addItem(t1)
@@ -446,16 +549,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func selectDisplay(_ sender: NSMenuItem) {
         guard let d = sender.representedObject as? SCDisplay else { return }
-        if !ScreenCaptureSource.hasPermission() {
-            _ = CGRequestScreenCaptureAccess()
-            let a = NSAlert()
-            a.messageText = "需要屏幕录制权限"
-            a.informativeText = "请在 系统设置 → 隐私与安全性 → 屏幕录制 中允许 FlowLight，然后重试。"
-            a.runModal()
-            return
-        }
+        guard ensureScreenPermission() else { return }
         syncSelection("screen:\(d.displayID)")
         coordinator.selectDisplay(d)
+    }
+
+    @objc private func selectWindowMenu(_ sender: NSMenuItem) {
+        guard let w = sender.representedObject as? SCWindow else { return }
+        guard ensureScreenPermission() else { return }
+        syncSelection("window:\(w.windowID)")
+        coordinator.selectWindow(w)
+    }
+
+    @objc private func selectWindowPermission() {
+        _ = ensureScreenPermission()
+        refreshWindows()
     }
 
     @objc private func selectInterp(_ sender: NSMenuItem) {

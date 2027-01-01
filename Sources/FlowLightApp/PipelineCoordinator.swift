@@ -95,6 +95,23 @@ final class PipelineCoordinator {
         setupPipeline(source: s, format: fmt)
     }
 
+    /// 源中断提示（窗口关闭/最小化等）：HUD 显示，预览保留最后一帧不黑屏。
+    private(set) var noticeLabel: String?
+    /// 源事件回调（App 层刷新源列表用）。
+    var onSourceEvent: ((String) -> Void)?
+
+    func selectWindow(_ window: SCWindow) {
+        stopCurrent()
+        if watchdogRestart { watchdogRestart = false } else { degradeLevel = 0 }
+        let s = WindowCaptureSource(window: window)
+        let fmt = s.availableFormats[0]
+        currentDeviceID = s.id
+        source = s
+        sourceLabel = "窗口 · \(s.displayName) · \(fmt.label)"
+        restartAction = { [weak self] in self?.selectWindow(window) }
+        setupPipeline(source: s, format: fmt)
+    }
+
     func selectDevice(_ dev: AVCaptureDevice) {
         stopCurrent()
         if watchdogRestart { watchdogRestart = false } else { degradeLevel = 0 }
@@ -198,6 +215,27 @@ final class PipelineCoordinator {
         lastDroppedLate = 0
         planDelayMs = plan.isPassthrough ? 0 : 1000.0 / format.nominalFPS
 
+        noticeLabel = nil
+        let sourceID = source.id
+        source.onEvent = { [weak self] event in
+            DispatchQueue.main.async {
+                guard let self, self.source?.id == sourceID else { return }
+                switch event {
+                case .started:
+                    self.noticeLabel = nil
+                case .interrupted(let msg):
+                    self.noticeLabel = "源中断：\(msg)（保留最后一帧，选其他源继续）"
+                    NSLog("FlowLight: source interrupted: %@", msg)
+                    self.onSourceEvent?(msg)
+                case .error(let e):
+                    self.noticeLabel = "源错误：\(e)（保留最后一帧，选其他源继续）"
+                    NSLog("FlowLight: source error: %@", "\(e)")
+                    self.onSourceEvent?("\(e)")
+                case .stopped:
+                    break
+                }
+            }
+        }
         source.onFrame = { [weak self, weak sched] packet in
             sched?.submit(packet)
             self?.recorder?.append(packet)
@@ -324,7 +362,9 @@ final class PipelineCoordinator {
                           inFPS, outFPS, s.interpP50Ms, s.droppedLate, s.repeated,
                           gpuMs, ProcessMetrics.cpuPercent(), ProcessMetrics.footprintMB(),
                           max(0, presentP50 - planDelayMs))
-        return recorder == nil ? base : base + "\n" + recordingLine()
+        var text = recorder == nil ? base : base + "\n" + recordingLine()
+        if let notice = noticeLabel { text += "\n" + notice }
+        return text
     }
 
     // MARK: - 录制（P4）
