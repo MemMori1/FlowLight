@@ -104,6 +104,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // 窗口源：枚举软件窗口 → 源列表「窗口」组；源中断（窗口关闭等）时刷新列表
         coordinator.onSourceEvent = { [weak self] _ in self?.refreshWindows() }
         refreshWindows()
+        // 首次打包授权：FL_REQUEST_SCREEN=1 启动即触发系统屏幕录制权限请求（登记到隐私列表）
+        if ProcessInfo.processInfo.environment["FL_REQUEST_SCREEN"] != nil {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { _ = CGRequestScreenCaptureAccess() }
+        }
         // FR-15：摄像头权限被拒时给引导
         if !UVCCaptureSource.discover().isEmpty, AVCaptureDevice.authorizationStatus(for: .video) == .denied {
             let a = NSAlert()
@@ -260,7 +264,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         _ = CGRequestScreenCaptureAccess()
         let a = NSAlert()
         a.messageText = "需要屏幕录制权限"
-        a.informativeText = "屏幕源和窗口源都需要「屏幕录制」权限。请在 系统设置 → 隐私与安全性 → 屏幕录制 中允许 FlowLight，然后重试。"
+        a.informativeText = "屏幕源和窗口源都需要「屏幕录制」权限。请在 系统设置 → 隐私与安全性 → 屏幕与系统音频录制 中允许 FlowLight，然后重试。"
         a.runModal()
         return ScreenCaptureSource.hasPermission()
     }

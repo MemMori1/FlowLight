@@ -40,6 +40,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>LSApplicationCategoryType</key><string>public.app-category.video</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSPrincipalClass</key><string>NSApplication</string>
+  <key>NSScreenCaptureUsageDescription</key><string>FlowLight 需要录制屏幕或单个软件窗口的画面，才能对它插帧和超分显示。</string>
   <key>NSCameraUsageDescription</key><string>FlowLight 需要访问采集卡（UVC 视频设备）才能采集画面。</string>
   <key>NSMicrophoneUsageDescription</key><string>FlowLight 需要访问音频输入设备才能录制采集卡的音频。</string>
   <key>NSHumanReadableCopyright</key><string>© 2027 FlowLight</string>
