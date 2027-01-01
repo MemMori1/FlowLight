@@ -26,6 +26,16 @@ final class WindowSourceFilterTests: XCTestCase {
                                                      isOnScreen: true, hasApp: false))
     }
 
+    func testPermittedByPreflightOrTitle() {
+        XCTAssertTrue(WindowSourceFilter.isPermitted(preflight: true, otherWindowTitles: []))
+        // preflight 缓存旧状态返回 false，但能看到其他应用窗口标题 = 已授权
+        XCTAssertTrue(WindowSourceFilter.isPermitted(preflight: false,
+                                                     otherWindowTitles: [nil, "", "  ", "文档"]))
+        XCTAssertFalse(WindowSourceFilter.isPermitted(preflight: false,
+                                                      otherWindowTitles: [nil, "", "   "]))
+        XCTAssertFalse(WindowSourceFilter.isPermitted(preflight: false, otherWindowTitles: []))
+    }
+
     func testPixelSizeEvenAndScaled() {
         let px = WindowSourceFilter.pixelSize(widthPoints: 801, heightPoints: 601, scale: 2)
         XCTAssertEqual(px.width, 1602)

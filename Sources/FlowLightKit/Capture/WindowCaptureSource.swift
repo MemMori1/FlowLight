@@ -18,6 +18,15 @@ public enum WindowSourceFilter {
         return width >= minWidth && height >= minHeight
     }
 
+    /// 权限真值：preflight 可能对运行中进程缓存旧状态（授权后仍返回 false），
+    /// 而其他应用的窗口标题只有拿到屏幕录制权限才可见 —— 任一成立即视为已授权。
+    public static func isPermitted(preflight: Bool, otherWindowTitles: [String?]) -> Bool {
+        if preflight { return true }
+        return otherWindowTitles.contains {
+            !($0 ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
+
     /// point 尺寸 × backing scale → 像素尺寸，取偶数（NV12 要求），并钳到上限内保持宽高比。
     public static func pixelSize(widthPoints: Double, heightPoints: Double, scale: Double,
                                  maxWidth: Int = 3840, maxHeight: Int = 2160) -> (width: Int, height: Int) {
@@ -63,12 +72,18 @@ public final class WindowCaptureSource: NSObject, CaptureSource, SCStreamOutput,
         availableFormats = [VideoFormat(width: px.width, height: px.height, nominalFPS: 30, pixelFormat: .nv12)]
     }
 
+    /// fetchWindows 用窗口标题确认过的授权状态（preflight 缓存旧值时靠它兜底）。
+    private static let permissionLock = NSLock()
+    private static var titlePermissionObserved = false
+
     /// 枚举可采集的窗口（异步）：过滤自身窗口、桌面窗口、太小窗口；按面积从大到小。
-    /// completion 第二个参数为是否有屏幕录制权限（无权限时窗口标题拿不到，列表不可靠）。
+    /// completion 第二个参数为是否有屏幕录制权限：preflight 或其他应用窗口标题非空
+    /// （标题只有有权限才拿得到；自身窗口标题不算，避免误报）。
     public static func fetchWindows(_ completion: @escaping ([SCWindow], Bool) -> Void) {
         let ownPID = ProcessInfo.processInfo.processIdentifier
         SCShareableContent.getExcludingDesktopWindows(true, onScreenWindowsOnly: true) { content, _ in
-            let windows = (content?.windows ?? []).filter { w in
+            let all = content?.windows ?? []
+            let windows = all.filter { w in
                 WindowSourceFilter.isEligible(width: Double(w.frame.width),
                                               height: Double(w.frame.height),
                                               processID: w.owningApplication?.processID,
@@ -76,15 +91,27 @@ public final class WindowCaptureSource: NSObject, CaptureSource, SCStreamOutput,
                                               isOnScreen: w.isOnScreen,
                                               hasApp: w.owningApplication != nil)
             }.sorted { $0.frame.width * $0.frame.height > $1.frame.width * $1.frame.height }
-            let permitted = CGPreflightScreenCaptureAccess()
+            let otherTitles = all
+                .filter { $0.owningApplication?.processID != ownPID }
+                .map { $0.title }
+            let permitted = WindowSourceFilter.isPermitted(
+                preflight: CGPreflightScreenCaptureAccess(), otherWindowTitles: otherTitles)
+            permissionLock.lock()
+            titlePermissionObserved = permitted
+            permissionLock.unlock()
             DispatchQueue.main.async { completion(windows, permitted) }
         }
     }
 
-    public static func hasPermission() -> Bool { CGPreflightScreenCaptureAccess() }
+    public static func hasPermission() -> Bool {
+        if CGPreflightScreenCaptureAccess() { return true }
+        permissionLock.lock()
+        defer { permissionLock.unlock() }
+        return titlePermissionObserved
+    }
 
     public func start(format: VideoFormat) throws {
-        guard CGPreflightScreenCaptureAccess() else {
+        guard Self.hasPermission() else {
             _ = CGRequestScreenCaptureAccess()
             throw FLError.permissionDenied("屏幕录制")
         }

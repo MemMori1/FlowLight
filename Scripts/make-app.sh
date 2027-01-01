@@ -1,5 +1,7 @@
 #!/bin/bash
-# P5 打包：release 构建 → FlowLight.app（Info.plist + 图标 + ad-hoc 签名）
+# P5 打包：release 构建 → FlowLight.app（Info.plist + 图标 + 稳定证书签名）
+# 签名优先用 Apple Development 证书：designated requirement 按 bundle id + 团队固定，
+# 屏幕录制等 TCC 授权跨构建不失效（ad-hoc 签名按 cdhash 记授权，每次打包都作废）。
 # 用法：Scripts/make-app.sh [输出目录]（默认 ./dist）
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -57,9 +59,18 @@ if [ ! -f "$ICNS" ]; then
 fi
 cp "$ICNS" "$APP/Contents/Resources/AppIcon.icns"
 
-echo "== 5/5 ad-hoc 签名 =="
-codesign --force --deep --sign - --timestamp=none "$APP"
+echo "== 5/5 签名 =="
+SIGN_IDENTITY="${FL_SIGN_IDENTITY:-Apple Development: wcg142857@gmail.com (HAVX4C7Q25)}"
+if security find-identity -v -p codesigning | grep -Fq "\"$SIGN_IDENTITY\""; then
+  echo "使用稳定证书签名：$SIGN_IDENTITY"
+  codesign --force --deep --sign "$SIGN_IDENTITY" --identifier com.flowlight.app --timestamp=none "$APP"
+else
+  echo "警告：找不到证书 $SIGN_IDENTITY，回退 ad-hoc 签名（TCC 授权每次打包都会失效）" >&2
+  codesign --force --deep --sign - --timestamp=none "$APP"
+fi
 codesign --verify --deep --strict "$APP" && echo "签名校验 OK"
+codesign -dvv "$APP" 2>&1 | grep -E "^(Identifier|TeamIdentifier|Signature|Authority)=" || true
+codesign -d -r- "$APP" 2>&1 | grep designated || true
 plutil -lint "$APP/Contents/Info.plist"
 echo
 echo "产物：$APP"

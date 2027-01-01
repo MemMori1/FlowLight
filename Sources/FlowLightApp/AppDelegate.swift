@@ -18,6 +18,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var displays: [SCDisplay] = []
     private var windows: [SCWindow] = []
     private var windowPermission = true
+    private var refreshingWindows = false
     private var lastWindowItem: SourceItem?
     private var smokeWindowSelectDone = false
     private var lastCapabilityJSON: Data?
@@ -230,7 +231,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         if !windowPermission {
             items.append(SourceItem(id: "window:permission", title: "窗口源需要屏幕录制权限",
-                                    subtitle: "点此授权后显示软件窗口", kind: .window))
+                                    subtitle: "点此打开系统设置授权，授权后自动显示", kind: .window))
         } else {
             for w in windows {
                 let app = w.owningApplication?.applicationName ?? "未知应用"
@@ -263,13 +264,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// 屏幕录制权限：无权限时请求 + 引导弹窗，返回是否有权限。
     @discardableResult
     private func ensureScreenPermission() -> Bool {
-        if ScreenCaptureSource.hasPermission() { return true }
+        if ScreenCaptureSource.hasPermission() || WindowCaptureSource.hasPermission() || windowPermission {
+            return true
+        }
         _ = CGRequestScreenCaptureAccess()
         let a = NSAlert()
         a.messageText = "需要屏幕录制权限"
-        a.informativeText = "屏幕源和窗口源都需要「屏幕录制」权限。请在 系统设置 → 隐私与安全性 → 屏幕与系统音频录制 中允许 FlowLight，然后重试。"
-        a.runModal()
-        return ScreenCaptureSource.hasPermission()
+        a.informativeText = "屏幕源和窗口源都需要「屏幕录制」权限。请在 系统设置 → 隐私与安全性 → 屏幕与系统音频录制 中允许 FlowLight。授权后窗口列表会自动刷新；如果已经允许仍提示，请退出并重新打开 FlowLight。"
+        a.addButton(withTitle: "打开系统设置")
+        a.addButton(withTitle: "稍后")
+        if a.runModal() == .alertFirstButtonReturn,
+           let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+            NSWorkspace.shared.open(url)
+        }
+        refreshWindows()
+        return ScreenCaptureSource.hasPermission() || WindowCaptureSource.hasPermission()
     }
 
     private func selectDisplay(display d: SCDisplay) {
@@ -282,10 +291,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         coordinator.selectWindow(w)
     }
 
-    /// 刷新窗口源列表（启动 / 回到前台 / 每 20 秒 / 源中断时）。
+    /// 刷新窗口源列表（启动 / 回到前台 / 源中断时；已授权每 20 秒，未授权每 2 秒等授权后自动出现）。
     private func refreshWindows() {
+        guard !refreshingWindows else { return }
+        refreshingWindows = true
         WindowCaptureSource.fetchWindows { [weak self] ws, permitted in
             guard let self else { return }
+            self.refreshingWindows = false
             self.windows = ws
             self.windowPermission = permitted
             self.rebuildSourceMenu()
@@ -336,7 +348,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.hdrChain = preview.hdrChainLabel
         ticks += 1
         if ticks % 2 == 0 { coordinator.watchdogTick() }   // FR-06 每秒一次
-        if ticks % 40 == 0 { refreshWindows() }            // 窗口列表每 20 秒刷新（新开的软件窗口自动出现）
+        // 窗口列表刷新：已授权每 20 秒（新开的软件窗口自动出现）；未授权每 2 秒，授权后自动出现
+        if windowPermission {
+            if ticks % 40 == 0 { refreshWindows() }
+        } else if ticks % 4 == 0 {
+            refreshWindows()
+        }
         if ticks % 4 == 0 {
             NSLog("FlowLight: %@", text.replacingOccurrences(of: "\n", with: " | "))
         }
