@@ -33,6 +33,26 @@ struct SourceItem: Identifiable {
     var kind: SourceKind = .test
 }
 
+/// 结构化管线读数（UI 大字读数卡用；hudText 仍保留给日志/状态行）
+struct PipelineStats {
+    var sourceLabel = "未启动"
+    var modeLabel = "—"
+    var planLabel = "—"
+    var displayHz: Double = 60
+    var inFPS: Double = 0
+    var outFPS: Double = 0
+    var interpP50Ms: Double = 0
+    var dropped: UInt64 = 0
+    var repeated: UInt64 = 0
+    var gpuMs: Double = 0
+    var cpuPercent: Double = 0
+    var memoryMB: Double = 0
+    var presentLatencyMs: Double = 0
+    var metalFXFrames: UInt64 = 0
+    var audioOn = false
+    var notice: String? = nil
+}
+
 @MainActor
 final class AppModel: ObservableObject {
     @Published var sources: [SourceItem] = []
@@ -40,6 +60,7 @@ final class AppModel: ObservableObject {
         didSet { if !suppress { onSelect?(selectedID) } }
     }
     @Published var hudText: String = ""
+    @Published var stats = PipelineStats()
     @Published var statusLine: String = ""
     @Published var isRecording: Bool = false
     @Published var showHUD: Bool = true

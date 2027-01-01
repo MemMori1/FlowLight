@@ -349,6 +349,31 @@ final class PipelineCoordinator {
         return ok
     }
 
+    /// 结构化读数（与 hudText 同源计算，UI 大字读数卡用）
+    func statsSnapshot(presented: UInt64, metalFX: UInt64, gpuMs: Double = 0, presentP50: Double = 0) -> PipelineStats {
+        var st = PipelineStats()
+        st.sourceLabel = sourceLabel
+        st.modeLabel = modeLabel
+        st.planLabel = planLabel
+        st.displayHz = displayHz
+        st.gpuMs = gpuMs
+        st.metalFXFrames = metalFX
+        st.audioOn = audio != nil
+        st.notice = noticeLabel
+        st.presentLatencyMs = max(0, presentP50 - planDelayMs)
+        st.cpuPercent = ProcessMetrics.cpuPercent()
+        st.memoryMB = ProcessMetrics.footprintMB()
+        if let s = scheduler?.snapshot() {
+            let elapsed = max(0.001, MonotonicClock.now() - startTime)
+            st.inFPS = Double(s.submitted) / elapsed
+            st.outFPS = Double(s.presented) / elapsed
+            st.interpP50Ms = s.interpP50Ms
+            st.dropped = s.droppedLate
+            st.repeated = s.repeated
+        }
+        return st
+    }
+
     // MARK: - HUD 文本
 
     func hudText(presented: UInt64, metalFX: UInt64, gpuMs: Double = 0, presentP50: Double = 0) -> String {

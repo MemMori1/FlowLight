@@ -56,6 +56,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         window.title = "FlowLight"
         window.appearance = NSAppearance(named: .darkAqua)
         window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        window.isMovableByWindowBackground = false
+        window.minSize = NSSize(width: 960, height: 600)
         window.center()
         window.collectionBehavior.insert(.fullScreenPrimary)
         preview = MetalPreviewView(frame: NSRect(x: 0, y: 0, width: 800, height: 450))
@@ -326,6 +329,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let text = coordinator.hudText(presented: preview.presentedCount(), metalFX: preview.metalFXCount(),
                                        gpuMs: preview.gpuMs(), presentP50: preview.presentLatencyP50())
         model.hudText = text
+        model.stats = coordinator.statsSnapshot(presented: preview.presentedCount(), metalFX: preview.metalFXCount(),
+                                                gpuMs: preview.gpuMs(), presentP50: preview.presentLatencyP50())
         model.statusLine = text.replacingOccurrences(of: "\n", with: "  ·  ")
         model.isRecording = coordinator.isRecording
         model.hdrChain = preview.hdrChainLabel
