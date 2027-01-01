@@ -1,0 +1,109 @@
+import AppKit
+import CoreMedia
+import CoreVideo
+import Foundation
+import ScreenCaptureKit
+
+/// FR-03 / FR-18：屏幕采集（ScreenCaptureKit，单显示器）。
+public final class ScreenCaptureSource: NSObject, CaptureSource, SCStreamOutput, SCStreamDelegate {
+    public let id: String
+    public let displayName: String
+    public let kind: CaptureKind = .screen
+    public private(set) var availableFormats: [VideoFormat] = []
+    public var onFrame: ((FramePacket) -> Void)?
+    public var onEvent: ((CaptureEvent) -> Void)?
+
+    private let display: SCDisplay
+    private let pixelWidth: Int
+    private let pixelHeight: Int
+    private var stream: SCStream?
+    private var currentFormat: VideoFormat?
+    private var nextID: UInt64 = 1
+    private let queue = DispatchQueue(label: "flowlight.capture.screen", qos: .userInteractive)
+
+    public init(display: SCDisplay) {
+        self.display = display
+        self.id = "screen-\(display.displayID)"
+        self.pixelWidth = Int(CGDisplayPixelsWide(display.displayID))
+        self.pixelHeight = Int(CGDisplayPixelsHigh(display.displayID))
+        let screenName = NSScreen.screens.first {
+            ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == display.displayID
+        }?.localizedName
+        self.displayName = "屏幕 · \(screenName ?? "显示器 \(display.displayID)")"
+        super.init()
+        let w = pixelWidth > 0 ? pixelWidth : Int(display.width)
+        let h = pixelHeight > 0 ? pixelHeight : Int(display.height)
+        availableFormats = [VideoFormat(width: w, height: h, nominalFPS: 60, pixelFormat: .nv12)]
+    }
+
+    /// 枚举可采集的显示器（异步）。
+    public static func fetchDisplays(_ completion: @escaping ([SCDisplay]) -> Void) {
+        SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) { content, _ in
+            let displays = content?.displays ?? []
+            DispatchQueue.main.async { completion(displays) }
+        }
+    }
+
+    public static func hasPermission() -> Bool { CGPreflightScreenCaptureAccess() }
+
+    public func start(format: VideoFormat) throws {
+        guard CGPreflightScreenCaptureAccess() else {
+            _ = CGRequestScreenCaptureAccess()
+            throw FLError.permissionDenied("屏幕录制")
+        }
+        let w = format.width, h = format.height
+        let cfg = SCStreamConfiguration()
+        cfg.width = w
+        cfg.height = h
+        cfg.minimumFrameInterval = CMTime(value: 1, timescale: Int32(format.nominalFPS))
+        cfg.queueDepth = 4
+        cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        cfg.showsCursor = false
+        cfg.scalesToFit = false
+        cfg.colorSpaceName = CGColorSpace.sRGB
+        let filter = SCContentFilter(display: display, excludingWindows: [])
+        let stream = SCStream(filter: filter, configuration: cfg, delegate: self)
+        do {
+            try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
+        } catch {
+            throw FLError.captureStartFailed("addStreamOutput: \(error.localizedDescription)")
+        }
+        self.stream = stream
+        currentFormat = format
+        Task { [weak self] in
+            do {
+                try await stream.startCapture()
+                self?.onEvent?(.started)
+            } catch {
+                self?.onEvent?(.error(.captureStartFailed("startCapture: \(error.localizedDescription)")))
+            }
+        }
+    }
+
+    public func stop() {
+        if let s = stream {
+            Task { try? await s.stopCapture() }
+        }
+        stream = nil
+        onEvent?(.stopped)
+    }
+
+    // MARK: - SCStreamOutput
+
+    public func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
+                       of outputType: SCStreamOutputType) {
+        guard outputType == .screen, let fmt = currentFormat,
+              let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        let packet = FramePacket(id: nextID, pts: pts, hostTime: MonotonicClock.nowNanos(),
+                                 format: fmt, buffer: pb)
+        nextID += 1
+        onFrame?(packet)
+    }
+
+    // MARK: - SCStreamDelegate
+
+    public func stream(_ stream: SCStream, didStopWithError error: Error) {
+        onEvent?(.interrupted(error.localizedDescription))
+    }
+}

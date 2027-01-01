@@ -1,0 +1,11 @@
+.build/
+DerivedData/
+dist/
+.swiftpm/
+*.bak*
+Sources.bak-*/
+.DS_Store
+._*
+*.xcodeproj
+xcuserdata/
+*.xcuserstate

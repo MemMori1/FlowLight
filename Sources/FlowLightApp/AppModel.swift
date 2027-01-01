@@ -1,0 +1,101 @@
+import Foundation
+import SwiftUI
+
+enum SourceKind {
+    case capture   // HDMI 采集卡（UVC）
+    case screen    // ScreenCaptureKit 屏幕源
+    case test      // 测试图案
+
+    var groupTitle: String {
+        switch self {
+        case .capture: return "采集卡"
+        case .screen: return "屏幕"
+        case .test: return "测试图案"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .capture: return "cable.connector"
+        case .screen: return "display"
+        case .test: return "square.grid.3x3"
+        }
+    }
+}
+
+struct SourceItem: Identifiable {
+    let id: String
+    let title: String
+    let subtitle: String
+    var kind: SourceKind = .test
+}
+
+@MainActor
+final class AppModel: ObservableObject {
+    @Published var sources: [SourceItem] = []
+    @Published var selectedID: String = "" {
+        didSet { if !suppress { onSelect?(selectedID) } }
+    }
+    @Published var hudText: String = ""
+    @Published var statusLine: String = ""
+    @Published var isRecording: Bool = false
+    @Published var showHUD: Bool = true
+    /// 是否检测到 HDMI 采集卡（无卡时侧栏显示引导卡）
+    @Published var hasCaptureCard: Bool = false
+    /// 当前呈现链路（SDR bgra8 / HDR 线性 rgba16Float · MetalFX / 色调映射…）
+    @Published var hdrChain: String = "SDR · bgra8"
+    @Published var appVersion: String = "1.14.0 · 本地内测"
+
+    @Published var interpolationMode: String = "auto" {
+        didSet { if !suppress { onInterp?(interpolationMode) } }
+    }
+    @Published var metalFX: Bool = true {
+        didSet { if !suppress { onMetalFX?(metalFX) } }
+    }
+    @Published var recordSource: String = "capture" {
+        didSet { if !suppress { onRecordSource?(recordSource) } }
+    }
+    @Published var codec: String = "hevc" {
+        didSet { if !suppress { onCodec?(codec) } }
+    }
+    @Published var audioOffset: Int = 0 {
+        didSet { if !suppress { onAudioOffset?(audioOffset) } }
+    }
+    /// HDR 观感：色调映射开关 / 参考白 / 峰值 / 曝光（滑杆实时生效）
+    @Published var toneMapHDR: Bool = false {
+        didSet { if !suppress { onHDRParams?() } }
+    }
+    @Published var hdrWhiteNits: Double = 203 {
+        didSet { if !suppress { onHDRParams?() } }
+    }
+    @Published var hdrPeakNits: Double = 1000 {
+        didSet { if !suppress { onHDRParams?() } }
+    }
+    @Published var hdrExposure: Double = 1.0 {
+        didSet { if !suppress { onHDRParams?() } }
+    }
+
+    var onSelect: ((String) -> Void)?
+    var onInterp: ((String) -> Void)?
+    var onMetalFX: ((Bool) -> Void)?
+    var onRecordSource: ((String) -> Void)?
+    var onCodec: ((String) -> Void)?
+    var onAudioOffset: ((Int) -> Void)?
+    var onHDRParams: (() -> Void)?
+    var onToggleRecord: (() -> Void)?
+    var onScreenshot: (() -> Void)?
+    var onSelfCheck: (() -> Void)?
+
+    /// 程序化赋值时不触发回调。
+    var suppress = false
+
+    func setWithoutCallbacks(_ body: () -> Void) {
+        suppress = true
+        body()
+        suppress = false
+    }
+
+    func sources(of kind: SourceKind) -> [SourceItem] {
+        sources.filter { $0.kind == kind }
+    }
+}

@@ -1,0 +1,608 @@
+import AppKit
+import AVFoundation
+import FlowLightKit
+import ScreenCaptureKit
+import SwiftUI
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var window: NSWindow!
+    private var preview: MetalPreviewView!
+    private var coordinator: PipelineCoordinator!
+    private let model = AppModel()
+    private var selectedSourceID = "test:1080"
+
+    private var titleTimer: Timer?
+    private var ticks = 0
+    private var sourceMenu: NSMenu!
+    private var displays: [SCDisplay] = []
+    private var lastCapabilityJSON: Data?
+    private var pipWindow: NSWindow?
+    private var settings = AppSettings.default
+    private var settingsURL: URL {
+        let fm = FileManager.default
+        let base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
+        return base.appendingPathComponent("FlowLight").appendingPathComponent("settings.json")
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        settings = AppSettings.load(from: settingsURL)
+        buildMenu()
+
+        // P1-3：上次崩溃/断电留下的 .partial → 移到 recovered/（不删除，只是别被下一次录制覆盖）
+        let leftovers = Recorder.recoverLeftovers()
+        if !leftovers.isEmpty {
+            let total = leftovers.reduce(Int64(0)) { $0 + $1.bytes } / 1_048_576
+            NSLog("FlowLight: 发现 %d 个未完成的录制（共 %lld MB）→ 已移到 recovered/：%@",
+                  leftovers.count, total, leftovers.map(\.name).joined(separator: ", "))
+        }
+
+        var rect = NSRect(x: 0, y: 0, width: 1600, height: 900)
+        // 调试：FL_WINDOW=2560x1440 可把窗口开大（测 MetalFX 超分 / 大尺寸呈现用）
+        if let spec = ProcessInfo.processInfo.environment["FL_WINDOW"] {
+            let parts = spec.lowercased().split(separator: "x")
+            if parts.count == 2, let w = Double(parts[0]), let h = Double(parts[1]), w > 200, h > 200 {
+                rect = NSRect(x: 0, y: 0, width: w, height: h)
+            }
+        }
+        window = NSWindow(contentRect: rect,
+                          styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                          backing: .buffered, defer: false)
+        window.title = "FlowLight"
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.titlebarAppearsTransparent = true
+        window.center()
+        window.collectionBehavior.insert(.fullScreenPrimary)
+        preview = MetalPreviewView(frame: NSRect(x: 0, y: 0, width: 800, height: 450))
+        window.contentView = NSHostingView(rootView: RootView(model: model, preview: preview))
+        model.setWithoutCallbacks {
+            model.showHUD = settings.showHUD
+            model.metalFX = settings.upscale.enabled
+            model.interpolationMode = Self.interpMode(settings.interpolation.mode).rawValue
+            model.recordSource = settings.recording.source
+            model.codec = Self.recorderCodec(settings.recording.codec).rawValue
+            model.audioOffset = settings.audio.offsetMs
+            model.toneMapHDR = settings.hdr.toneMapEnabled
+            model.hdrWhiteNits = settings.hdr.whiteNits
+            model.hdrPeakNits = settings.hdr.peakNits
+            model.hdrExposure = settings.hdr.exposure
+        }
+        // 冒烟覆盖：FL_HDR_WHITE / FL_HDR_PEAK / FL_HDR_EXPOSURE / FL_TONEMAP=1
+        let env0 = ProcessInfo.processInfo.environment
+        if let v = env0["FL_HDR_WHITE"], let d = Double(v) { model.setWithoutCallbacks { model.hdrWhiteNits = d } }
+        if let v = env0["FL_HDR_PEAK"], let d = Double(v) { model.setWithoutCallbacks { model.hdrPeakNits = d } }
+        if let v = env0["FL_HDR_EXPOSURE"], let d = Double(v) { model.setWithoutCallbacks { model.hdrExposure = d } }
+        if env0["FL_TONEMAP"] != nil { model.setWithoutCallbacks { model.toneMapHDR = true } }
+        preview.toneMapHDR = model.toneMapHDR
+        preview.toneMapWhiteNits = Float(model.hdrWhiteNits)
+        preview.toneMapExposure = Float(model.hdrExposure)
+        preview.hdrPeakNits = Float(model.hdrPeakNits)
+        wireModel()
+
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+
+        coordinator = PipelineCoordinator()
+        preview.useMetalFX = settings.upscale.enabled
+        coordinator.recordingCodec = Self.recorderCodec(settings.recording.codec)
+        applySettingsToCoordinator()
+        preview.frameProvider = { [weak coordinator] target in coordinator?.nextFrame(forTarget: target) }
+        coordinator.start()
+        buildSources()
+
+        // FR-18：异步拉取显示器列表 → 重建源菜单 + 侧栏
+        ScreenCaptureSource.fetchDisplays { [weak self] ds in
+            self?.displays = ds
+            self?.rebuildSourceMenu()
+            self?.buildSources()
+        }
+        // FR-15：摄像头权限被拒时给引导
+        if !UVCCaptureSource.discover().isEmpty, AVCaptureDevice.authorizationStatus(for: .video) == .denied {
+            let a = NSAlert()
+            a.messageText = "需要摄像头权限"
+            a.informativeText = "FlowLight 需要「摄像头」权限才能读取采集卡。请到 系统设置 → 隐私与安全性 → 摄像头 中允许。"
+            a.runModal()
+        }
+
+        titleTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.tick() }
+
+        NotificationCenter.default.addObserver(self, selector: #selector(devicesChanged),
+                                               name: AVCaptureDevice.wasConnectedNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(devicesChanged),
+                                               name: AVCaptureDevice.wasDisconnectedNotification, object: nil)
+
+        // 调试钩子：FL_AUTORECORD=1 → 1.5s 后开始录制、6s 后停止；FL_AUTOSHOT=1 → 2.5s 截图
+        let env = ProcessInfo.processInfo.environment
+        if env["FL_AUTORECORD"] != nil {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                _ = self?.coordinator.startRecording()
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 6.0) { [weak self] in
+                self?.coordinator.stopRecording { url in
+                    NSLog("FlowLight: auto-record done %@", url?.path ?? "nil")
+                }
+            }
+        }
+        if env["FL_SWITCH_TEST"] != nil {
+            let steps: [(Double, String)] = [(1.5, "test:720"), (3.0, "test:4k"), (4.5, "test:1080"),
+                                              (6.0, "test:hdr"), (7.5, "test:4k"), (9.0, "test:1080")]
+            for (t, id) in steps {
+                DispatchQueue.main.asyncAfter(deadline: .now() + t) { [weak self] in self?.model.selectedID = id }
+            }
+        }
+        if env["FL_AUTODIAG"] != nil {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in self?.exportDiagnostics() }
+        }
+        if env["FL_AUTOSHOT"] != nil {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in self?.screenshot() }
+        }
+    }
+
+    // MARK: - SwiftUI 模型接线
+
+    private func wireModel() {
+        model.onSelect = { [weak self] id in self?.selectSource(id) }
+        model.onInterp = { [weak self] raw in
+            guard let self, let m = PipelineCoordinator.InterpolationMode(rawValue: raw) else { return }
+            self.coordinator.interpolationMode = m
+            self.saveSettings()
+            self.coordinator.restartPipeline()
+        }
+        model.onMetalFX = { [weak self] on in
+            self?.preview.useMetalFX = on
+            self?.preview.invalidate()
+            self?.saveSettings()
+        }
+        model.onHDRParams = { [weak self] in
+            guard let self else { return }
+            preview.toneMapHDR = model.toneMapHDR
+            preview.toneMapWhiteNits = Float(model.hdrWhiteNits)
+            preview.toneMapExposure = Float(model.hdrExposure)
+            preview.hdrPeakNits = Float(model.hdrPeakNits)
+            preview.invalidate()
+            saveSettings()
+        }
+        model.onRecordSource = { [weak self] raw in
+            self?.coordinator.recordSource = raw == "display" ? .display : .capture
+            self?.saveSettings()
+        }
+        model.onCodec = { [weak self] raw in
+            guard let self, let c = Recorder.Codec(rawValue: raw) else { return }
+            self.coordinator.recordingCodec = c
+            self.saveSettings()
+        }
+        model.onAudioOffset = { [weak self] ms in
+            self?.coordinator.setAudioOffset(Double(ms))
+            self?.saveSettings()
+        }
+        model.onToggleRecord = { [weak self] in self?.toggleRecording() }
+        model.onScreenshot = { [weak self] in self?.screenshot() }
+        model.onSelfCheck = { [weak self] in self?.runSelfCheck() }
+    }
+
+    private func selectSource(_ id: String) {
+        selectedSourceID = id
+        if id == "test:1080" { coordinator.selectTestPattern(.p1080) }
+        else if id == "test:720" { coordinator.selectTestPattern(.p720) }
+        else if id == "test:4k" { coordinator.selectTestPattern(.p4k) }
+        else if id == "test:hdr" { coordinator.selectTestPattern(.p1080, hdr: true) }
+        else if id.hasPrefix("screen:") {
+            let did = UInt32(id.dropFirst("screen:".count)) ?? 0
+            if let d = displays.first(where: { $0.displayID == did }) { selectDisplay(display: d) }
+        } else if id.hasPrefix("uvc:") {
+            let uid = String(id.dropFirst("uvc:".count))
+            if let d = UVCCaptureSource.discover().first(where: { $0.uniqueID == uid }) { coordinator.selectDevice(d) }
+        }
+    }
+
+    private func buildSources() {
+        var items: [SourceItem] = []
+        let captureDevices = UVCCaptureSource.discover()
+        for d in captureDevices {
+            items.append(SourceItem(id: "uvc:\(d.uniqueID)", title: d.localizedName, subtitle: "采集卡（UVC）", kind: .capture))
+        }
+        for d in displays {
+            let name = NSScreen.screens.first {
+                ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == d.displayID
+            }?.localizedName ?? "显示器 \(d.displayID)"
+            items.append(SourceItem(id: "screen:\(d.displayID)", title: "屏幕 · \(name)", subtitle: "ScreenCaptureKit", kind: .screen))
+        }
+        items.append(SourceItem(id: "test:1080", title: "测试图案 1080p30", subtitle: "NV12 · LLFI 2×", kind: .test))
+        items.append(SourceItem(id: "test:720", title: "测试图案 720p30", subtitle: "NV12 · MetalFX 放大", kind: .test))
+        items.append(SourceItem(id: "test:4k", title: "测试图案 4K30", subtitle: "NV12 · MetalFlow 2×", kind: .test))
+        items.append(SourceItem(id: "test:hdr", title: "测试图案 1080p30 HDR", subtitle: "P010 · 渐变+50–4000nit 高光块", kind: .test))
+        model.setWithoutCallbacks {
+            model.sources = items
+            model.selectedID = selectedSourceID
+            model.hasCaptureCard = !captureDevices.isEmpty
+        }
+    }
+
+    private func selectDisplay(display d: SCDisplay) {
+        if !ScreenCaptureSource.hasPermission() {
+            _ = CGRequestScreenCaptureAccess()
+            let a = NSAlert()
+            a.messageText = "需要屏幕录制权限"
+            a.informativeText = "请在 系统设置 → 隐私与安全性 → 屏幕录制 中允许 FlowLight，然后重试。"
+            a.runModal()
+            return
+        }
+        coordinator.selectDisplay(d)
+    }
+
+    // MARK: - 定时刷新 HUD
+
+    private func tick() {
+        let text = coordinator.hudText(presented: preview.presentedCount(), metalFX: preview.metalFXCount(),
+                                       gpuMs: preview.gpuMs(), presentP50: preview.presentLatencyP50())
+        model.hudText = text
+        model.statusLine = text.replacingOccurrences(of: "\n", with: "  ·  ")
+        model.isRecording = coordinator.isRecording
+        model.hdrChain = preview.hdrChainLabel
+        ticks += 1
+        if ticks % 2 == 0 { coordinator.watchdogTick() }   // FR-06 每秒一次
+        if ticks % 4 == 0 {
+            NSLog("FlowLight: %@", text.replacingOccurrences(of: "\n", with: " | "))
+        }
+    }
+
+    // MARK: - 菜单 / 快捷键
+
+    private func buildMenu() {
+        let main = NSMenu()
+
+        let appItem = NSMenuItem()
+        main.addItem(appItem)
+        let appMenu = NSMenu()
+        appMenu.addItem(withTitle: "关于 FlowLight", action: nil, keyEquivalent: "")
+        appMenu.addItem(.separator())
+        let quit = NSMenuItem(title: "退出 FlowLight", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenu.addItem(quit)
+        appItem.submenu = appMenu
+
+        let srcItem = NSMenuItem(title: "源", action: nil, keyEquivalent: "")
+        main.addItem(srcItem)
+        sourceMenu = NSMenu(title: "源")
+        srcItem.submenu = sourceMenu
+        rebuildSourceMenu()
+
+        let dispItem = NSMenuItem(title: "显示", action: nil, keyEquivalent: "")
+        main.addItem(dispItem)
+        let disp = NSMenu(title: "显示")
+        addItem(to: disp, title: "显示 / 隐藏 HUD", action: #selector(toggleHUD), key: "h")
+        addItem(to: disp, title: "全屏", action: #selector(toggleFullScreen), key: "f")
+        addItem(to: disp, title: "MetalFX 超分 开 / 关", action: #selector(toggleMetalFX), key: "m")
+        addItem(to: disp, title: "置顶小窗", action: #selector(togglePiP), key: "w")
+        addItem(to: disp, title: "HDR 优先（P010 采集）", action: #selector(toggleHDRPreference), key: "e")
+        addItem(to: disp, title: "HDR → SDR 色调映射（PQ）", action: #selector(toggleToneMap), key: "")
+        addItem(to: disp, title: "自动匹配刷新率", action: #selector(autoMatchRefresh), key: "v")
+        dispItem.submenu = disp
+
+        // 录制 / 工具
+        let recItem = NSMenuItem(title: "录制", action: nil, keyEquivalent: "")
+        main.addItem(recItem)
+        let rec = NSMenu(title: "录制")
+        addItem(to: rec, title: "开始 / 停止录制", action: #selector(toggleRecording), key: "r")
+        rec.addItem(.separator())
+        for (title, codec) in [("HEVC（默认）", Recorder.Codec.hevc), ("ProRes 422 HQ", .proRes422HQ), ("ProRes 422", .proRes422)] {
+            let it = NSMenuItem(title: title, action: #selector(selectCodec(_:)), keyEquivalent: "")
+            it.target = self
+            it.representedObject = codec
+            rec.addItem(it)
+        }
+        rec.addItem(.separator())
+        addItem(to: rec, title: "截图（当前帧）", action: #selector(screenshot), key: "p")
+        addItem(to: rec, title: "运行能力自检…", action: #selector(runSelfCheck), key: "t")
+        addItem(to: rec, title: "重新探测能力（约 40 秒）…", action: #selector(runSelfCheckFresh), key: "")
+        addItem(to: rec, title: "导出诊断…", action: #selector(exportDiagnostics), key: "d")
+        rec.addItem(.separator())
+        for (title, src) in [("录制源：采集源（默认）", "capture"), ("录制源：显示输出（插帧后）", "display")] {
+            let it = NSMenuItem(title: title, action: #selector(selectRecordSource(_:)), keyEquivalent: "")
+            it.target = self
+            it.representedObject = src
+            rec.addItem(it)
+        }
+        rec.addItem(.separator())
+        for (title, delta) in [("音频偏移 +20ms", 20), ("音频偏移 −20ms", -20), ("音频偏移 归零", 0)] {
+            let it = NSMenuItem(title: title, action: #selector(adjustAudioOffset(_:)), keyEquivalent: "")
+            it.target = self
+            it.representedObject = delta
+            rec.addItem(it)
+        }
+        recItem.submenu = rec
+
+        // 插帧（FR-05）
+        let interpItem = NSMenuItem(title: "插帧", action: nil, keyEquivalent: "")
+        main.addItem(interpItem)
+        let interp = NSMenu(title: "插帧")
+        for (title, mode) in [("自动（推荐）", PipelineCoordinator.InterpolationMode.auto),
+                              ("关（直通）", .off), ("强制 2×", .x2), ("强制 4×", .x4)] {
+            let it = NSMenuItem(title: title, action: #selector(selectInterp(_:)), keyEquivalent: "")
+            it.target = self
+            it.representedObject = mode.rawValue
+            interp.addItem(it)
+        }
+        interpItem.submenu = interp
+
+        NSApp.mainMenu = main
+    }
+
+    private func applySettingsToCoordinator() {
+        coordinator.interpolationMode = Self.interpMode(settings.interpolation.mode)
+        coordinator.interpSigma = settings.interpolation.sigma
+        coordinator.interpMaxFlow = Float(settings.interpolation.maxFlow)
+        coordinator.interpConfMin = Float(settings.interpolation.confMin)
+        coordinator.recordSource = settings.recording.source == "display" ? .display : .capture
+        coordinator.audioOffsetMs = Double(settings.audio.offsetMs)
+        coordinator.preferHDR = settings.preferHDR
+        coordinator.formatPreference = { [weak self] id in self?.settings.deviceProfiles[id] }
+        coordinator.onFormatChosen = { [weak self] id, label in
+            self?.settings.deviceProfiles[id] = label
+            self?.saveSettings()
+        }
+    }
+
+    private static func interpMode(_ m: InterpolationSettings.Mode) -> PipelineCoordinator.InterpolationMode {
+        switch m {
+        case .auto: return .auto
+        case .off: return .off
+        case .x2: return .x2
+        case .x4: return .x4
+        }
+    }
+
+    private static func settingsMode(_ m: PipelineCoordinator.InterpolationMode) -> InterpolationSettings.Mode {
+        switch m {
+        case .auto: return .auto
+        case .off: return .off
+        case .x2: return .x2
+        case .x4: return .x4
+        }
+    }
+
+    private static func recorderCodec(_ c: RecordingSettings.Codec) -> Recorder.Codec {
+        switch c {
+        case .hevc10: return .hevc
+        case .proRes422HQ: return .proRes422HQ
+        case .proRes422: return .proRes422
+        }
+    }
+
+    private static func settingsCodec(_ c: Recorder.Codec) -> RecordingSettings.Codec {
+        switch c {
+        case .hevc: return .hevc10
+        case .proRes422HQ: return .proRes422HQ
+        case .proRes422: return .proRes422
+        }
+    }
+
+    private func saveSettings() {
+        settings.upscale.enabled = model.metalFX
+        settings.showHUD = model.showHUD
+        settings.recording.codec = Self.settingsCodec(coordinator.recordingCodec)
+        settings.interpolation.mode = Self.settingsMode(coordinator.interpolationMode)
+        settings.recording.source = coordinator.recordSource == .display ? "display" : "capture"
+        settings.audio.offsetMs = Int(coordinator.audioOffsetMs)
+        settings.hdr.toneMapEnabled = model.toneMapHDR
+        settings.hdr.whiteNits = model.hdrWhiteNits
+        settings.hdr.peakNits = model.hdrPeakNits
+        settings.hdr.exposure = model.hdrExposure
+        try? settings.save(to: settingsURL)
+    }
+
+    private func addItem(to menu: NSMenu, title: String, action: Selector, key: String) {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
+        item.keyEquivalentModifierMask = [.option, .command]
+        item.target = self
+        menu.addItem(item)
+    }
+
+    private func rebuildSourceMenu() {
+        sourceMenu.removeAllItems()
+        let devices = UVCCaptureSource.discover()
+        for d in devices {
+            let item = NSMenuItem(title: d.localizedName, action: #selector(selectDevice(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = d
+            sourceMenu.addItem(item)
+        }
+        if !devices.isEmpty { sourceMenu.addItem(.separator()) }
+        for d in displays {
+            let name = NSScreen.screens.first {
+                ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == d.displayID
+            }?.localizedName ?? "显示器 \(d.displayID)"
+            let item = NSMenuItem(title: "屏幕 · \(name)（ScreenCaptureKit）", action: #selector(selectDisplay(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = d
+            sourceMenu.addItem(item)
+        }
+        if !displays.isEmpty { sourceMenu.addItem(.separator()) }
+        let t1 = NSMenuItem(title: "测试图案 1080p30", action: #selector(selectTest1080), keyEquivalent: "")
+        t1.target = self
+        sourceMenu.addItem(t1)
+        let t2 = NSMenuItem(title: "测试图案 4K30", action: #selector(selectTest4K), keyEquivalent: "")
+        t2.target = self
+        sourceMenu.addItem(t2)
+        let t3 = NSMenuItem(title: "测试图案 720p30（MetalFX 放大演示）", action: #selector(selectTest720), keyEquivalent: "")
+        t3.target = self
+        sourceMenu.addItem(t3)
+    }
+
+    private func syncSelection(_ id: String) {
+        selectedSourceID = id
+        model.setWithoutCallbacks { model.selectedID = id }
+    }
+
+    @objc private func selectDevice(_ sender: NSMenuItem) {
+        guard let dev = sender.representedObject as? AVCaptureDevice else { return }
+        syncSelection("uvc:\(dev.uniqueID)")
+        coordinator.selectDevice(dev)
+    }
+
+    @objc private func selectTest1080() { syncSelection("test:1080"); coordinator.selectTestPattern(.p1080) }
+    @objc private func selectTest4K() { syncSelection("test:4k"); coordinator.selectTestPattern(.p4k) }
+    @objc private func selectTest720() { syncSelection("test:720"); coordinator.selectTestPattern(.p720) }
+
+    @objc private func selectDisplay(_ sender: NSMenuItem) {
+        guard let d = sender.representedObject as? SCDisplay else { return }
+        if !ScreenCaptureSource.hasPermission() {
+            _ = CGRequestScreenCaptureAccess()
+            let a = NSAlert()
+            a.messageText = "需要屏幕录制权限"
+            a.informativeText = "请在 系统设置 → 隐私与安全性 → 屏幕录制 中允许 FlowLight，然后重试。"
+            a.runModal()
+            return
+        }
+        syncSelection("screen:\(d.displayID)")
+        coordinator.selectDisplay(d)
+    }
+
+    @objc private func selectInterp(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String else { return }
+        model.interpolationMode = raw
+    }
+
+    @objc private func exportDiagnostics() {
+        let text = coordinator.hudText(presented: preview.presentedCount(), metalFX: preview.metalFXCount(), gpuMs: preview.gpuMs(), presentP50: preview.presentLatencyP50())
+        let url = Diagnostics.export(capabilityJSON: lastCapabilityJSON, settings: settings, metricsText: text)
+        NSLog("FlowLight: 诊断导出 → %@", url?.path ?? "(失败)")
+    }
+
+    @objc private func autoMatchRefresh() {
+        _ = coordinator.autoMatchRefreshRate()
+    }
+
+    @objc private func toggleToneMap() {
+        model.toneMapHDR.toggle()   // 经 onHDRParams 同步 preview + 落盘
+        NSLog("FlowLight: HDR 色调映射(PQ→SDR) = %@（参考白 %.0f nit · 峰值 %.0f nit）",
+              model.toneMapHDR ? "on" : "off", model.hdrWhiteNits, model.hdrPeakNits)
+    }
+
+    @objc private func toggleHDRPreference() {
+        coordinator.preferHDR.toggle()
+        settings.preferHDR = coordinator.preferHDR
+        saveSettings()
+        NSLog("FlowLight: preferHDR = %@", coordinator.preferHDR ? "on" : "off")
+    }
+
+    @objc private func togglePiP() {
+        if let w = pipWindow {
+            w.close()
+            pipWindow = nil
+            return
+        }
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 270),
+                         styleMask: [.titled, .closable, .resizable],
+                         backing: .buffered, defer: false)
+        w.title = "FlowLight · 置顶小窗"
+        w.level = .floating
+        w.isReleasedWhenClosed = false
+        let v = MetalPreviewView(frame: NSRect(x: 0, y: 0, width: 480, height: 270))
+        v.frameProvider = { [weak self] _ in self?.preview.lastFrame }
+        w.contentView = v
+        w.center()
+        w.makeKeyAndOrderFront(nil)
+        pipWindow = w
+    }
+
+    @objc private func selectRecordSource(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String else { return }
+        model.recordSource = raw
+    }
+
+    @objc private func adjustAudioOffset(_ sender: NSMenuItem) {
+        guard let delta = sender.representedObject as? Int else { return }
+        let v = delta == 0 ? 0 : model.audioOffset + delta
+        model.audioOffset = max(-200, min(200, v))
+        NSLog("FlowLight: audio offset %d ms", model.audioOffset)
+    }
+
+    @objc private func toggleHUD() {
+        model.showHUD.toggle()
+        settings.showHUD = model.showHUD
+        saveSettings()
+    }
+
+    @objc private func toggleFullScreen() {
+        window.toggleFullScreen(nil)
+        NSCursor.setHiddenUntilMouseMoves(true)
+    }
+
+    @objc private func toggleMetalFX() {
+        model.metalFX.toggle()
+    }
+
+    @objc private func toggleRecording() {
+        if coordinator.isRecording {
+            coordinator.stopRecording { url in
+                NSLog("FlowLight: 录制结束 %@", url?.path ?? "(失败)")
+            }
+        } else {
+            let ok = coordinator.startRecording()
+            NSLog("FlowLight: 录制 %@", ok ? "开始" : "启动失败")
+        }
+    }
+
+    @objc private func selectCodec(_ sender: NSMenuItem) {
+        guard let c = sender.representedObject as? Recorder.Codec else { return }
+        model.codec = c.rawValue
+    }
+
+    @objc private func screenshot() {
+        guard let frame = preview.lastFrame else { return }
+        let url = Screenshot.defaultURL()
+        let ok = Screenshot.save(frame, to: url)
+        NSLog("FlowLight: 截图 %@ %@", ok ? "成功" : "失败", url.path)
+    }
+
+    @objc private func runSelfCheck() {
+        // P1-5：有缓存就直接用（毫秒级）；没有才真跑（~40s）并写缓存
+        DispatchQueue.global(qos: .utility).async {
+            let (report, cached) = CapabilityCache.cachedOrRun()
+            NSLog("FlowLight: 能力自检（%@）", cached ? "缓存" : "新探测")
+            self.presentCapability(report, cached: cached)
+        }
+    }
+
+    /// 强制重新探测（忽略缓存）。
+    @objc private func runSelfCheckFresh() {
+        NSLog("FlowLight: 重新探测能力（约 40 秒）…")
+        DispatchQueue.global(qos: .utility).async {
+            CapabilityCache.invalidate()
+            let report = CapabilityProbe.run()
+            CapabilityCache.save(report)
+            self.presentCapability(report, cached: false)
+        }
+    }
+
+    private func presentCapability(_ report: CapabilityReport, cached: Bool) {
+        do {
+            let data = try? JSONEncoder().encode(report)
+            DispatchQueue.main.async {
+                self.lastCapabilityJSON = data
+                let alert = NSAlert()
+                alert.messageText = cached ? "能力自检结果（缓存）" : "能力自检结果"
+                alert.informativeText = report.summary()
+                alert.runModal()
+            }
+        }
+    }
+
+    @objc private func devicesChanged(_ note: Notification) {
+        rebuildSourceMenu()
+        buildSources()
+        if let id = coordinator.currentDeviceID {
+            let stillThere = UVCCaptureSource.discover().contains { $0.uniqueID == id }
+            if !stillThere {
+                coordinator.selectTestPattern(.p1080, reason: "采集设备已断开")
+            }
+        }
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    func applicationWillTerminate(_ notification: Notification) {
+        saveSettings()
+        coordinator?.stop()
+    }
+}

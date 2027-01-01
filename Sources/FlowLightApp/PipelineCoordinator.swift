@@ -1,0 +1,379 @@
+import AVFoundation
+import AppKit
+import FlowLightKit
+import Foundation
+import ScreenCaptureKit
+
+/// P1–P3：采集 → 调度器 → 插帧后端（LLFI / MetalFlow）→ 呈现；支持切换源 / 热插拔。
+enum TestPatternKind {
+    case p1080, p720, p4k
+    var formatIndex: Int {
+        switch self { case .p1080: return 0; case .p4k: return 2; case .p720: return 3 }
+    }
+}
+
+final class PipelineCoordinator {
+    private(set) var sourceLabel: String = "未启动"
+    private(set) var modeLabel: String = "—"
+    private(set) var planLabel: String = "—"
+    private(set) var displayHz: Double = 60
+    private(set) var currentDeviceID: String?
+
+    private var source: CaptureSource?
+    private var backend: InterpolationBackend?
+    private var scheduler: PresentationScheduler?
+    private var startTime: Double = 0
+    private var currentFormat: VideoFormat?
+    private var recorder: Recorder?
+    private var recordingStart: Double = 0
+    private var audio: AudioPipeline?
+    private var audioCapture: AudioCaptureService?
+    var audioEnabled = true
+
+    // FR-05 插帧模式；FR-06 降级
+    enum InterpolationMode: String { case auto, off, x2, x4 }
+    var interpolationMode: InterpolationMode = .auto
+    private var degradeLevel = 0          // 0 正常 → 1 跳过 LLFI → 2 直通
+    private var lastDroppedLate: UInt64 = 0
+    private var watchdogRestart = false      // 本次重启是看门狗触发的（不要重置 degradeLevel）
+    private var lastDegradeAt: Double = 0
+    private var restartAction: (() -> Void)?
+
+    // FR-14 设备档案 / 插帧参数；FR-21 录制源
+    var formatPreference: ((String) -> String?)?
+    var onFormatChosen: ((String, String) -> Void)?
+    var interpSigma: Double = 4.0
+    var interpMaxFlow: Float = 128
+    var interpConfMin: Float = 0.02
+
+    enum RecordSource { case capture, display }
+    var recordSource: RecordSource = .capture
+    private var lastRecordedKey = ""
+    var audioOffsetMs: Double = 0
+    var preferHDR = false
+    private var currentVideoDelay: Double = 0
+    private var planDelayMs: Double = 0
+    var recordingCodec: Recorder.Codec = .hevc
+    /// 自动分段（秒）；0 = 不分段。默认 10 分钟（崩溃最多丢一段）。
+    var recordingSegmentSeconds: Double = 600
+    var recordingBitrateMbps: Int = 60
+
+    // MARK: - 启动 / 选择源
+
+    func start() {
+        // 测试用：FL_TEST_FORMAT=4k / 720p 直接进测试图案
+        if let f = ProcessInfo.processInfo.environment["FL_TEST_FORMAT"]?.lowercased() {
+            if f == "4k" { selectTestPattern(.p4k, reason: "FL_TEST_FORMAT"); return }
+            if f == "720p" { selectTestPattern(.p720, reason: "FL_TEST_FORMAT"); return }
+            if f == "hdr" { selectTestPattern(.p1080, reason: "FL_TEST_FORMAT", hdr: true); return }
+        }
+        let devices = UVCCaptureSource.discover()
+        if let dev = devices.first {
+            let status = AVCaptureDevice.authorizationStatus(for: .video)
+            if status == .notDetermined {
+                AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
+                    DispatchQueue.main.async {
+                        if granted { self?.selectDevice(dev) } else { self?.selectTestPattern(.p1080, reason: "无摄像头权限") }
+                    }
+                }
+                return
+            }
+            if status == .authorized { selectDevice(dev); return }
+        }
+        selectTestPattern(.p1080, reason: devices.isEmpty ? "未检测到采集设备" : "无摄像头权限")
+    }
+
+    func selectDisplay(_ display: SCDisplay) {
+        stopCurrent()
+        if watchdogRestart { watchdogRestart = false } else { degradeLevel = 0 }
+        let s = ScreenCaptureSource(display: display)
+        let fmt = s.availableFormats[0]
+        currentDeviceID = s.id
+        source = s
+        sourceLabel = "\(s.displayName) · \(fmt.label)"
+        restartAction = { [weak self] in self?.selectDisplay(display) }
+        setupPipeline(source: s, format: fmt)
+    }
+
+    func selectDevice(_ dev: AVCaptureDevice) {
+        stopCurrent()
+        if watchdogRestart { watchdogRestart = false } else { degradeLevel = 0 }
+        restartAction = { [weak self] in self?.selectDevice(dev) }
+        let s = UVCCaptureSource(device: dev)
+        let pref = formatPreference?(dev.uniqueID)
+        guard let fmt = s.availableFormats.first(where: { $0.label == pref }) ?? s.pickDefaultFormat(preferHDR: preferHDR) else {
+            selectTestPattern(.p1080, reason: "设备没有可用格式")
+            return
+        }
+        onFormatChosen?(dev.uniqueID, fmt.label)
+        currentDeviceID = dev.uniqueID
+        source = s
+        sourceLabel = "\(s.displayName) · \(fmt.label)"
+        setupPipeline(source: s, format: fmt)
+    }
+
+    func selectTestPattern(_ kind: TestPatternKind, reason: String = "手动选择", hdr: Bool = false) {
+        stopCurrent()
+        if watchdogRestart { watchdogRestart = false } else { degradeLevel = 0 }
+        restartAction = { [weak self] in self?.selectTestPattern(kind, reason: reason, hdr: hdr) }
+        let s = TestPatternSource()
+        let fmt = hdr ? s.availableFormats[4] : s.availableFormats[kind.formatIndex]
+        currentDeviceID = nil
+        source = s
+        sourceLabel = "测试图案（\(reason)）· \(fmt.label)"
+        setupPipeline(source: s, format: fmt)
+    }
+
+    private func stopCurrent() {
+        source?.stop()
+        source = nil
+        backend?.teardown()
+        backend = nil
+        scheduler = nil
+        audioCapture?.stop()
+        audioCapture = nil
+        audio?.stop()
+        audio = nil
+    }
+
+    // MARK: - 音频（P3b）
+
+    private func startAudio(videoDelay: Double) {
+        guard audioEnabled else { return }
+        guard AudioCaptureService.discoverAudioDevice() != nil else { return }   // 无音频输入设备 → 静默跳过
+        currentVideoDelay = videoDelay
+        guard let pipe = AudioPipeline(clock: AVSyncClock(videoDelay: videoDelay, userOffsetMs: audioOffsetMs, targetBuffer: 0.04)) else { return }
+        do { try pipe.start() } catch {
+            NSLog("FlowLight: audio engine start failed \(error)")
+            return
+        }
+        let cap = AudioCaptureService()
+        cap.onSamples = { [weak self, weak pipe] samples, host in
+            pipe?.push(samples)
+            // P1-3：音频 PTS 用采集时刻对齐视频时间轴（不再从 0 开始数样本）
+            self?.recorder?.appendAudio(samples, hostTime: host)
+        }
+        do {
+            try cap.start()
+        } catch {
+            NSLog("FlowLight: audio capture unavailable: \(error)")
+            pipe.stop()
+            return
+        }
+        audio = pipe
+        audioCapture = cap
+        NSLog("FlowLight: audio on（videoDelay %.1fms）", videoDelay * 1000)
+    }
+
+    // MARK: - 管线
+
+    private func setupPipeline(source: CaptureSource, format: VideoFormat) {
+        displayHz = Double(NSScreen.main?.maximumFramesPerSecond ?? 60)
+        var plan = FrameRatePlanner.plan(sourceFPS: format.nominalFPS, displayHz: displayHz,
+                                         capability: .integerOnly(maxMultiplier: 4))
+        // P0 实测：60fps 源做 2×→120fps 的每帧预算只有 8.33ms，而 LLFI 1080p 2× 约 12ms
+        // （MetalFlow 更慢 15–20ms）→ 跟不上。自动模式下 60fps 源直接直通（120Hz 屏上每帧显示 2 次，无抖动）。
+        if interpolationMode == .auto, format.nominalFPS >= 59, !plan.isPassthrough {
+            plan = FrameRatePlanner.forced(sourceFPS: format.nominalFPS, displayHz: displayHz, multiplier: 1)
+        }
+        // 注：自动切「有理倍率」暂不启用 —— 在 160Hz 屏 + 30fps 源上会选到 4×（120fps），
+        // 1080p LLFI 4× 实测 35ms > 33ms 预算 → 掉帧。保留手动路径（planner 已支持）。
+        switch interpolationMode {
+        case .auto: break
+        case .off: plan = FrameRatePlanner.forced(sourceFPS: format.nominalFPS, displayHz: displayHz, multiplier: 1)
+        case .x2: plan = FrameRatePlanner.forced(sourceFPS: format.nominalFPS, displayHz: displayHz, multiplier: 2)
+        case .x4: plan = FrameRatePlanner.forced(sourceFPS: format.nominalFPS, displayHz: displayHz, multiplier: 4)
+        }
+        planLabel = plan.isPassthrough ? "直通" : String(format: "%.2f× → %d fps", plan.ratio, Int(plan.targetFPS.rounded()))
+
+        let tPrep = MonotonicClock.now()
+        let backend = makeBackend(format: format, plan: plan)
+        let prepMs = (MonotonicClock.now() - tPrep) * 1000
+        if prepMs > 50 { NSLog("FlowLight: backend prepare %.0f ms（%@）", prepMs, modeLabel) }
+        if modeLabel.hasPrefix("直通") { planLabel = "直通" }
+        let sched = PresentationScheduler(plan: plan, backend: backend)
+        scheduler = sched
+        startTime = MonotonicClock.now()
+        currentFormat = format
+        lastDroppedLate = 0
+        planDelayMs = plan.isPassthrough ? 0 : 1000.0 / format.nominalFPS
+
+        source.onFrame = { [weak self, weak sched] packet in
+            sched?.submit(packet)
+            self?.recorder?.append(packet)
+        }
+        do {
+            try source.start(format: format)
+        } catch {
+            NSLog("FlowLight: source start failed \(error)")
+        }
+        NSLog("FlowLight: pipeline \(sourceLabel) | \(modeLabel) | \(planLabel) | display \(Int(displayHz))Hz")
+        let vd = plan.isPassthrough ? 0 : PhaseMath.delay(sourceFPS: format.nominalFPS)
+        startAudio(videoDelay: vd)
+    }
+
+    private func makeBackend(format: VideoFormat, plan: RatePlan) -> InterpolationBackend {
+        if degradeLevel >= 2 {
+            modeLabel = "直通（降级）"
+            return PassthroughBackend()
+        }
+        if !plan.isPassthrough {
+            let integerM = plan.integerMultiplier
+            let m = integerM ?? max(2, Int(ceil(plan.ratio)))
+            let cfg = InterpolationConfig(width: format.width, height: format.height,
+                                          pixelFormat: format.pixelFormat,
+                                          phases: plan.phases, multiplier: m)
+            // ① 仅整数倍 + ≤1080p + NV12 → LLFI（降级时跳过）
+            if integerM == 2 || integerM == 4,
+               degradeLevel < 1, format.pixelFormat == .nv12, format.width <= 1920, format.height <= 1080 {
+                let b = LLFIBackend()
+                do {
+                    try b.prepare(cfg)
+                    modeLabel = "LLFI \(m)×"
+                    return b
+                } catch {
+                    NSLog("FlowLight: LLFI prepare failed: \(error)")
+                }
+            }
+            // ② 其它（>1080p / LLFI 不可用）→ MetalFlow
+            let mf = MetalFlowBackend()
+            mf.sigma = Float(interpSigma)
+            mf.maxFlow = interpMaxFlow
+            mf.confMin = interpConfMin
+            do {
+                try mf.prepare(cfg)
+                modeLabel = "MetalFlow \(m)×"
+                return mf
+            } catch {
+                NSLog("FlowLight: MetalFlow prepare failed: \(error)")
+            }
+        }
+        modeLabel = "直通"
+        return PassthroughBackend()
+    }
+
+    func nextFrame(forTarget target: Double) -> FramePacket? {
+        guard let f = scheduler?.nextFrame(forTarget: target) else { return nil }
+        if recorder != nil, recordSource == .display {
+            let key = "\(f.id)-\(f.pts.value)-\(f.flags.rawValue)"
+            if key != lastRecordedKey {
+                lastRecordedKey = key
+                recorder?.append(f)
+            }
+        }
+        return f
+    }
+
+    func setAudioOffset(_ ms: Double) {
+        audioOffsetMs = ms
+        audio?.configure(videoDelay: currentVideoDelay, offsetMs: ms)
+    }
+
+    // MARK: - 看门狗（FR-06）
+
+    /// 由 UI 定时器每秒调用：迟到丢帧突增 → 降级一级并重启管线。
+    func watchdogTick() {
+        // 启动后 3 秒内不判降级：首帧冷启动的迟到不算数
+        if MonotonicClock.now() - startTime < 3.0 { return }
+        guard let s = scheduler?.snapshot() else { return }
+        let delta = s.droppedLate >= lastDroppedLate ? s.droppedLate - lastDroppedLate : 0
+        lastDroppedLate = s.droppedLate
+        // 冷却 10s：避免降级 → 重启 → 又降级 的循环（每次重启都会新建一个 VT processor，永不释放）
+        if MonotonicClock.now() - lastDegradeAt < 10 { return }
+        if DegradePolicy().evaluate(lateDelta: delta, consecutiveFailures: 0) == .degrade, degradeLevel < 2 {
+            degradeLevel += 1
+            lastDegradeAt = MonotonicClock.now()
+            watchdogRestart = true
+            NSLog("FlowLight: watchdog → 降级到 level %d（迟到 +%llu/s）", degradeLevel, delta)
+            restartAction?()
+        }
+    }
+
+    func restartPipeline() { restartAction?() }
+
+    /// P0 #5：把显示器切到「刷新率是目标帧率整数倍」的档位（如 160Hz 屏 + 60fps 目标 → 120Hz），然后重启管线。
+    @discardableResult
+    func autoMatchRefreshRate() -> Bool {
+        guard let fmt = currentFormat else { return false }
+        let plan = FrameRatePlanner.plan(sourceFPS: fmt.nominalFPS, displayHz: displayHz,
+                                         capability: .integerOnly(maxMultiplier: 4))
+        let target = plan.isPassthrough ? fmt.nominalFPS : plan.targetFPS
+        guard let mode = DisplayModeController.bestMode(for: target) else {
+            NSLog("FlowLight: 刷新率已匹配（目标 %.0f fps，当前 %.0f Hz）", target, displayHz)
+            return false
+        }
+        let ok = DisplayModeController.setMode(mode)
+        NSLog("FlowLight: 切刷新率 %.0fHz → %.0fHz (%@)", displayHz, mode.refreshRate, ok ? "成功" : "失败")
+        if ok {
+            displayHz = mode.refreshRate
+            restartAction?()
+        }
+        return ok
+    }
+
+    // MARK: - HUD 文本
+
+    func hudText(presented: UInt64, metalFX: UInt64, gpuMs: Double = 0, presentP50: Double = 0) -> String {
+        guard let s = scheduler?.snapshot() else { return "\(sourceLabel) · \(modeLabel)" }
+        let elapsed = max(0.001, MonotonicClock.now() - startTime)
+        let inFPS = Double(s.submitted) / elapsed
+        let outFPS = Double(s.presented) / elapsed
+        let audioState = audio == nil ? "关" : "开"
+        let base = String(format: "%@\n%@ · %@ · 显示 %.0fHz · MetalFX %llu · 音频 %@\n入 %.0f / 出 %.0f fps · 插帧 p50 %.1fms · 丢 %llu · 重复 %llu\nGPU %.1fms · CPU %.0f%% · 内存 %.0fMB · 呈现延迟(超Δ) p50 %.1fms",
+                          sourceLabel, modeLabel, planLabel, displayHz, metalFX, audioState,
+                          inFPS, outFPS, s.interpP50Ms, s.droppedLate, s.repeated,
+                          gpuMs, ProcessMetrics.cpuPercent(), ProcessMetrics.footprintMB(),
+                          max(0, presentP50 - planDelayMs))
+        return recorder == nil ? base : base + "\n" + recordingLine()
+    }
+
+    // MARK: - 录制（P4）
+
+    var isRecording: Bool { recorder != nil }
+
+    @discardableResult
+    func startRecording() -> Bool {
+        guard recorder == nil, let fmt = currentFormat else { return false }
+        let url = Recorder.defaultURL(codec: recordingCodec)
+        if let secs = Recorder.remainingSeconds(codec: recordingCodec, bitrateMbps: recordingBitrateMbps, at: url), secs < 60 {
+            NSLog("FlowLight: 磁盘余量不足（%.0f 秒）", secs)
+            return false
+        }
+        let rec = Recorder()
+        do {
+            let pf: PixelFormat = (recordSource == .display && modeLabel.contains("MetalFlow")) ? .bgra8 : .nv12
+            try rec.start(Recorder.Config(codec: recordingCodec, bitrateMbps: recordingBitrateMbps,
+                                          width: fmt.width, height: fmt.height, fps: fmt.nominalFPS, url: url,
+                                          pixelFormat: pf, segmentSeconds: recordingSegmentSeconds))
+        } catch {
+            NSLog("FlowLight: 录制启动失败 \(error)")
+            return false
+        }
+        rec.onSegmentFinished = { u in NSLog("FlowLight: 自动分段完成 %@", u.lastPathComponent) }
+        recorder = rec
+        lastRecordedKey = ""
+        recordingStart = MonotonicClock.now()
+        NSLog("FlowLight: 开始录制 \(url.path)")
+        return true
+    }
+
+    func stopRecording(completion: @escaping (URL?) -> Void) {
+        guard let rec = recorder else { completion(nil); return }
+        recorder = nil
+        rec.finish { result in
+            let url = try? result.get()
+            DispatchQueue.main.async { completion(url) }
+        }
+    }
+
+    private func recordingLine() -> String {
+        guard let rec = recorder else { return "" }
+        let st = rec.status()
+        let t = Int(MonotonicClock.now() - recordingStart)
+        return String(format: "  ● REC %02d:%02d  %@  %llu 帧（丢 %llu）", t / 60, t % 60, recordingCodec.label, st.frames, st.dropped)
+    }
+
+    func stop() {
+        stopCurrent()
+    }
+}

@@ -1,0 +1,219 @@
+import CoreVideo
+import Foundation
+
+/// 输出时间轴调度器（详细设计 §4.3–§4.5）。
+/// 线程安全：submit 在采集线程，nextFrame 在呈现线程（display link），VT 回调在系统队列。
+public final class PresentationScheduler {
+
+    public struct Stats: Sendable {
+        public var submitted: UInt64 = 0
+        public var presented: UInt64 = 0
+        public var interpolated: UInt64 = 0
+        public var droppedLate: UInt64 = 0
+        public var repeated: UInt64 = 0
+        public var duplicates: UInt64 = 0
+        public var sceneCuts: UInt64 = 0
+        public var interpP50Ms: Double = 0
+        public var interpP99Ms: Double = 0
+        public var queued: Int = 0
+    }
+
+    private struct Slot {
+        let outputPTS: Double
+        let isInterpolated: Bool
+        let requestID: UInt64
+        var frame: FramePacket?
+    }
+
+    private let plan: RatePlan
+    private let backend: InterpolationBackend
+    private let maxQueue: Int
+    private let delay: Double
+    private let lateThreshold: Double
+    private let tolerance: Double
+
+    private let outInterval: Double
+    private let lock = NSLock()
+    private var queue: [Slot] = []
+    private var lastFrame: FramePacket?
+    private var lastPresented: FramePacket?
+    private var lastPresentedPTS: Double?
+    private var nextRequestID: UInt64 = 1
+    private var pairIndex: Int = 0
+    private var stats = Stats()
+    private var interpSamples: [Double] = []
+    // FL_PERF_LOG=1 诊断：源帧 MAD 均值（判重复/切镜的依据）
+    private var perfMadSum = 0.0
+    private var perfMadCount = 0
+
+    public init(plan: RatePlan, backend: InterpolationBackend,
+                maxQueue: Int = 4, tolerance: Double = 0.008) {
+        self.plan = plan
+        self.backend = backend
+        self.maxQueue = max(2, maxQueue)
+        self.delay = plan.isPassthrough ? 0 : PhaseMath.delay(sourceFPS: plan.sourceFPS)
+        self.outInterval = plan.targetFPS > 0 ? 1.0 / plan.targetFPS : 1.0 / 60.0
+        self.lateThreshold = PhaseMath.lateThreshold(frameInterval: outInterval)
+        self.tolerance = tolerance
+    }
+
+    public func reset() {
+        lock.lock(); defer { lock.unlock() }
+        queue.removeAll()
+        pairIndex = 0
+        lastFrame = nil
+        lastPresented = nil
+        lastPresentedPTS = nil
+        stats = Stats()
+        interpSamples.removeAll()
+    }
+
+    // MARK: - 采集侧
+
+    public func submit(_ packet: FramePacket) {
+        var pending: (request: InterpolationRequest, rid: UInt64)?
+        var perfLine: String?
+
+        lock.lock()
+        stats.submitted += 1
+        let t = MonotonicClock.seconds(fromTicks: packet.hostTime)
+
+        if let prev = lastFrame {
+            let analysis = FrameAnalysis.compare(prev.buffer, packet.buffer)
+            if analysis.isDuplicate { stats.duplicates += 1 }
+            if analysis.isSceneCut { stats.sceneCuts += 1 }
+            perfMadSum += analysis.mad; perfMadCount += 1
+
+            // 相位每对源帧都推进（有理倍率节拍不因重复/切镜漂移）
+            let phases = plan.isPassthrough ? [] : plan.phases(forPair: pairIndex)
+            if !phases.isEmpty { pairIndex += 1 }
+            let prevT = MonotonicClock.seconds(fromTicks: prev.hostTime)
+            let wantInterp = !analysis.isDuplicate && !analysis.isSceneCut && !phases.isEmpty
+
+            var queuedInterp = false
+            if wantInterp {
+                let outs = backend.dequeueOutputs(phases.count)
+                if outs.count == phases.count {
+                    let rid = nextRequestID
+                    nextRequestID += 1
+                    for phase in phases {
+                        let pts = prevT + Double(phase) * (t - prevT) + delay
+                        queue.append(Slot(outputPTS: pts, isInterpolated: true, requestID: rid, frame: nil))
+                    }
+                    let request = InterpolationRequest(previous: prev, current: packet,
+                                                       phases: phases, outputs: outs)
+                    pending = (request, rid)
+                    queuedInterp = true
+                }
+            }
+            if !queuedInterp {
+                // 重复帧 / 切镜 / 输出缓冲不足：不跑插帧，但相位槽仍要占——
+                // 填上一帧保持输出节拍（60fps 出帧），否则呈现侧只能重复 tick，
+                // 出帧掉到源帧率附近（2027-01-01 HDR 图案实测出 37fps）。
+                for phase in phases {
+                    let pts = prevT + Double(phase) * (t - prevT) + delay
+                    queue.append(Slot(outputPTS: pts, isInterpolated: false, requestID: 0, frame: prev))
+                }
+            }
+            queue.append(Slot(outputPTS: t + delay, isInterpolated: false, requestID: 0, frame: packet))
+        } else {
+            // 第一帧：不做延迟，立即呈现
+            queue.append(Slot(outputPTS: t, isInterpolated: false, requestID: 0, frame: packet))
+        }
+        lastFrame = packet
+        trimLocked()
+        if ProcessInfo.processInfo.environment["FL_PERF_LOG"] == "1",
+           stats.submitted % 90 == 0, perfMadCount > 0 {
+            perfLine = String(format: "FlowLight perf sched submitted %llu presented %llu interp %llu dup %llu cut %llu dropped %llu repeated %llu queued %d madAvg %.2f",
+                              stats.submitted, stats.presented, stats.interpolated,
+                              stats.duplicates, stats.sceneCuts, stats.droppedLate,
+                              stats.repeated, queue.count, perfMadSum / Double(perfMadCount))
+            perfMadSum = 0; perfMadCount = 0
+        }
+        lock.unlock()
+        if let perfLine { NSLog("%@", perfLine) }
+
+        // 锁外提交（后端可能同步回调 completion）
+        if let p = pending {
+            let start = MonotonicClock.now()
+            backend.submit(p.request) { [weak self] result in
+                self?.complete(requestID: p.rid, result: result, start: start)
+            }
+        }
+    }
+
+    private func complete(requestID: UInt64, result: Result<InterpolationResult, FLError>, start: Double) {
+        let ms = (MonotonicClock.now() - start) * 1000
+        lock.lock(); defer { lock.unlock() }
+        switch result {
+        case .success(let r):
+            recordLatency(ms)
+            var idx = 0
+            for i in queue.indices where queue[i].requestID == requestID && queue[i].frame == nil {
+                if idx < r.frames.count {
+                    queue[i].frame = r.frames[idx]
+                    idx += 1
+                }
+            }
+        case .failure:
+            queue.removeAll { $0.requestID == requestID && $0.frame == nil }
+            stats.droppedLate += 1
+        }
+    }
+
+    private func recordLatency(_ ms: Double) {
+        interpSamples.append(ms)
+        if interpSamples.count > 120 { interpSamples.removeFirst(interpSamples.count - 120) }
+    }
+
+    private func trimLocked() {
+        while queue.count > maxQueue {
+            let s = queue.removeFirst()
+            if s.isInterpolated && s.frame == nil { stats.droppedLate += 1 }
+        }
+    }
+
+    // MARK: - 呈现侧
+
+    /// 返回本次 display-link tick 应该呈现的帧；没有新帧时返回上一帧（并计入 repeated）。
+    public func nextFrame(forTarget target: Double) -> FramePacket? {
+        lock.lock(); defer { lock.unlock() }
+        while let first = queue.first {
+            if first.outputPTS > target + tolerance { break }
+            if let f = first.frame {
+                queue.removeFirst()
+                lastPresented = f
+                lastPresentedPTS = first.outputPTS
+                stats.presented += 1
+                if f.flags.contains(.interpolated) { stats.interpolated += 1 }
+                return f
+            }
+            if target - first.outputPTS > lateThreshold {
+                queue.removeFirst()
+                stats.droppedLate += 1
+                continue
+            }
+            break
+        }
+        // 重复只算「错过输出节拍」：160Hz 显示 + 60fps 输出时每秒约 100 个 tick
+        // 本来就没有新帧（画面保持），那不是重复帧故障，之前 HUD 重复数虚高。
+        if let lp = lastPresentedPTS, target - lp > outInterval * 2.5 {
+            stats.repeated += 1
+        }
+        return lastPresented
+    }
+
+    // MARK: - 指标
+
+    public func snapshot() -> Stats {
+        lock.lock(); defer { lock.unlock() }
+        var s = stats
+        s.queued = queue.count
+        let sorted = interpSamples.sorted()
+        if !sorted.isEmpty {
+            s.interpP50Ms = sorted[sorted.count / 2]
+            s.interpP99Ms = sorted[min(sorted.count - 1, Int(Double(sorted.count) * 0.99))]
+        }
+        return s
+    }
+}

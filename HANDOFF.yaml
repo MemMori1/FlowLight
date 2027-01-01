@@ -1,0 +1,350 @@
+# ============================================================================
+# FlowLight（流光）交接状态文件 / HANDOFF
+# 规则：每次开发结束（无论谁做的）必须更新本文件：
+#   - 做了什么 → changelog
+#   - 已验证什么 → verified（带命令 + 数字 + 日期）
+#   - 进行中 / 下一步 → next
+#   - 已知问题 / 踩过的坑 → known_issues / pitfalls（后来者别再踩）
+# 更新时间：2027-01-01 21:00 (+08:00)（缪接手：HDR 线性超分 + UI 产品化，代码已备、未在 Mac 构建验证）
+# ============================================================================
+
+meta:
+  project: FlowLight（流光）— Mac 实时采集 · 插帧 · 超分 · 录制
+  updated_at: "2027-01-01T21:00:00+08:00"
+  updated_by: 缪 / Muse（接手轮次；此前 lead DeepSeek Harness）
+  workspace: /Volumes/其它/streaming
+  code_root: /Volumes/其它/streaming/FlowLight
+  docs:
+    - mac-采集-插帧-高画质-调研报告.docx   # 调研（23 页）
+    - mac-采集-插帧-落地方案.docx           # 落地方案（11 页）
+    - M4-四场景落地清单.docx                # 本机实测清单（12 页）
+    - FlowLight-概要设计说明书.docx         # HLD（12 页）
+    - FlowLight-详细设计说明书.docx         # LLD（19 页）
+    - FlowLight/README.md                   # 代码说明
+  machine:
+    model: Mac mini M4 (Mac16,10), 10 核 CPU / 10 核 GPU / 16 GB
+    os: macOS 27.2 (26B123)
+    display: TITAN ARMY P2710V, 3840x2160, 可选刷新率 30/50/60/120/144/160Hz
+    capture_card: 无（UVC / 音频采集 / 热插拔 无法真机验证）
+    toolchain: Swift 6.4.2 (swift-tools 6.2), Xcode 27.2, Homebrew
+
+howto:
+  env: "export CLANG_MODULE_CACHE_PATH=/tmp/mc SWIFT_MODULECACHE_PATH=/tmp/sc"
+  build: "cd FlowLight && swift build --disable-sandbox --scratch-path /tmp/fl-build"
+  test: "swift test --disable-sandbox --scratch-path /tmp/fl-build   # 44 tests"
+  run_app: "/tmp/fl-build/debug/FlowLight   # 或 swift run FlowLight"
+  bench: "/tmp/fl-build/debug/flowlight-bench <cmd>"
+  bench_cmds:
+    - "probe       能力探测（LLFI/OpticalFlow/FRC/MetalFX，真实试跑一帧，约 40s）"
+    - "llfi        LLFI 720p/1080p × 2×/4× 耗时"
+    - "plan        FrameRatePlanner 示例表"
+    - "flowtest    MetalFlow 端到端（1080p / 4K）耗时"
+    - "metalfx     MetalFX Spatial 耗时"
+    - "recordtest  Recorder 落盘（HEVC / ProRes HQ / 422 / BGRA 帧）"
+    - "audiotest   AudioPipeline 播放链路（440Hz 正弦 → tap 测 RMS）"
+    - "quality     画质评测（合成序列 PSNR：全局平移 + 遮挡两种场景，含分区诊断）"
+    - "rate <llfi|metal> <w> <h> <srcFPS> <mult> [sec] [paceMs] [cpu|gpu|qos]   吞吐/延迟（paceMs: -1 按节拍(默认) / 0 背靠背 / >0 固定间隔 ms；第 9 参为保温实验；输出含「处理 + 线程唤醒」分解）"
+    - "modes       显示模式 / 刷新率匹配建议"
+    - "reuse       验证 VTFrameProcessor 复用（历史用途）"
+  app_env:
+    - "FL_TEST_FORMAT=4k|720p|hdr  启动即用对应测试图案"
+    - "FL_AUTORECORD=1  1.5s 后开始录制、6s 后停（验证录制）"
+    - "FL_AUTOSHOT=1    2.5s 截图"
+    - "FL_AUTODIAG=1    2s 导出诊断 zip"
+    - "FL_SWITCH_TEST=1 快速切源 6 次（回归 VT 崩溃）"
+    - "FL_RECORD_DIR / FL_SHOT_DIR / FL_DIAG_DIR  改输出目录（沙箱里用 /tmp）"
+    - "FL_WINDOW=2560x1440  窗口尺寸（测 MetalFX 超分 / 大尺寸呈现）"
+    - "FL_SUPPORT_DIR=/tmp/x  能力缓存/设置目录（沙箱里 ~/Library/Application Support 写不进去）"
+  sandbox_notes: >
+    本会话在 DSH 沙箱里：swift build 必须 --disable-sandbox + --scratch-path /tmp/fl-build
+    （workspace 里写 .build 会 EPERM）；写 ~/Movies 等目录会被拒 → 用 FL_*_DIR 指到 /tmp。
+    重启后 /tmp 清空，需要重建 /tmp/mc /tmp/sc 并重新 build。
+
+conventions:
+  rule: "每次开发结束必须更新本文件：changelog / verified / modules / phases / pitfalls / known_issues / next / meta.updated_at"
+  read_first: ["pitfalls", "known_issues"]
+  detail: "见 README.md 的「开发约定（每次开发都必须遵守）」一节"
+  commands: "见本文件 howto"
+
+status_legend:
+  done: 已实现且有验证
+  partial: 已实现未充分验证
+  wip: 进行中
+  todo: 未开始
+  blocked: 需要硬件/外部条件
+
+phases:
+  P0_骨架: done
+  P1_原生插帧_调度器: done
+  P2_MetalFlow_MetalFX: done
+  P3_体验_HUD_快捷键_热插拔: done
+  P3b_音频: done            # 播放链路已验证；UVC 音频采集 blocked（无卡）
+  P4_录制_截图_设置_自检: done
+  P5_打包发布: partial      # ✅ .app bundle + Info.plist + 图标 + ad-hoc 签名；⬜ 公证 / 兼容矩阵 / Beta
+
+modules:
+  capture:
+    uvc: partial            # AVCaptureDevice 格式协商/回调已写；无硬件未真机验证
+    screen: partial         # ScreenCaptureKit 单显示器；已在本机点过能出图；多窗口未做
+    test_pattern: done      # 1080p30/60, 4K30, 720p30, P010 HDR
+    hotplug: partial        # 通知 + 断开回退已写；无硬件未验
+  interpolation:
+    llfi: done              # ≤1080p NV12 2×/4×；1080p 2× 11.6–12ms
+    metalflow: done         # VTOpticalFlow + warp_blend(v1)；4K 30→60 12.9ms
+    metalflow_occlusion: done  # v4 候选光流选择：带纹理遮挡 53.21 dB（LLFI 47.68）；无纹理纯色物体仍是短板
+    rational_multiplier: done  # 相位按 floor((i+1)r)-floor(ir)-1 交替；自动启用已禁用（见 pitfalls）
+    duplicate_scene_cut: done  # 4×4 块平均 + 阈值 1.2 / 18（P1-4 校准，见 verified）
+  upscale:
+    metalfx_spatial: done   # 1080p→4K 3.4ms（bench 含等待 4.5ms）；drawable>帧时自动启用
+    metalfx_hdr_linear: partial  # 2027-01-01 21:00 缪：P010→线性 rgba16Float→MetalFX(linear)→rgba16Float drawable+EDR；代码已备，未构建/未真机验证（审批超时+外接盘满）
+    metalfx_temporal: todo  # 需要深度/运动矢量，外部采集帧没有 → 不做
+  scheduler:
+    slots_phases_delay: done
+    latency_budget: done     # 30→60 预算 33.3ms/源帧（够）；60→120 预算 8.33ms（不够，已自动直通）；节拍降频见 known_issues.paced_latency
+    drop_policy: done
+    watchdog_degrade: done  # 迟到 ≥5/s → 降级一级（LLFI→MetalFlow→直通）；启动 3s 内不判
+  presenter:
+    cametal_display_link: done
+    edr_p010: done
+    same_frame_skip: done   # 160Hz 下重复 tick 不重绘
+    hdr_tone_mapping: done   # fmain_p010_tonemap：PQ EOTF → 203nit 参考白 → ACES 近似 → gamma2.2；菜单可切
+    hdr_linear_edr: partial  # fmain_p010_linear：PQ→尼特→线性 sRGB(1.0=203nit)→rgba16Float+EDR；未构建验证
+  audio:
+    avsync_clock: done
+    audio_pipeline: done    # AVAudioEngine + 源节点 + 环形缓冲 + 分数读指针重采样（±1%）
+    audio_capture: blocked  # AVCaptureAudioDataOutput 已写；无卡未验
+    audio_offset_ui: done   # 菜单 ±20ms
+  recording:
+    hevc_prores: done       # HEVC / ProRes 422 HQ / 422；HEVC 60Mbps 默认
+    audio_track: done       # AAC 320k（Float32 → CMSampleBuffer）
+    display_output_source: done  # 录「显示输出」：NV12 / BGRA 均可（Config.pixelFormat）
+    crash_recovery_partial: done   # 启动扫 *.partial → 移到 recovered/（不删）；AVAssetWriter 的 .partial 无 moov 无法修复 # .partial 崩溃恢复未做
+    auto_segment: done   # Config.segmentSeconds（默认 600s）；到点自动收尾开下一段 _seg002…；onSegmentFinished 回调
+  screenshot: done
+  diagnostics:
+    capability_probe: done
+    capability_cache: done   # CapabilityCache：按 OS build + GPU 存 JSON；冷 2.8s → 热 0.2ms；菜单可强制重探
+    diagnostics_zip: done
+    telemetry: done          # GPU ms / CPU% / 内存 / 呈现延迟(超Δ) / 插帧 p50 / 丢帧
+  settings:
+    persist: done            # ~/Library/Application Support/FlowLight/settings.json
+    device_profiles: done    # deviceID → 格式 label
+  ui:
+    swiftui_shell: partial   # 2027-01-01 21:00 缪重做：深色专业风、源分组+SF Symbols、HUD 卡、REC 胶囊、状态栏链路读数；未构建/未截图验证
+    menus_shortcuts: done    # ⌥⌘R 录制 · ⌥⌘P 截图 · ⌥⌘H HUD · ⌥⌘F 全屏 · ⌥⌘W 小窗 · ⌥⌘T 自检 · ⌥⌘D 诊断 · ⌥⌘E HDR · ⌥⌘V 刷新率 · ⌥⌘M MetalFX
+    onboarding: partial      # 无采集卡引导卡已加（接卡自动出现 + 测试图案按钮）；未验证
+    app_icon: done           # Scripts/make-icon.py → AppIcon.icns（packaging.icon 已 done，此处原 todo 为过时）
+  packaging:
+    app_bundle: done         # Scripts/make-app.sh → dist/FlowLight.app（2.6MB）
+    info_plist: done         # com.flowlight.app · LSMinimumSystemVersion 26.0 · 相机/麦克风用途描述
+    icon: done               # Scripts/make-icon.py（Pillow）→ AppIcon.icns
+    adhoc_sign: done         # codesign --force --deep --sign - ；codesign --verify --strict 通过
+    notarize: todo           # Developer ID / notarytool 需要证书
+    compat_matrix: todo      # M1/M2/M3/macOS 26.x 兼容矩阵
+  display_modes:
+    refresh_matching: done   # DisplayModeController + 菜单「自动匹配刷新率」
+
+verified:
+  - { date: "2027-01-01", item: "LLFI 1080p 2× 耗时", result: "11.6–12.0 ms/次", cmd: "flowlight-bench llfi" }
+  - { date: "2027-01-01", item: "LLFI 1080p 4× 耗时", result: "35.0 ms/次", cmd: "flowlight-bench llfi" }
+  - { date: "2027-01-01", item: "LLFI 720p 2×", result: "3.56 ms", cmd: "flowlight-bench llfi" }
+  - { date: "2027-01-01", item: "VTOpticalFlow", result: "1080p 12.5ms / 4K 37.4ms（输出 1/8 分辨率：1080p→240x135）", cmd: "flowlight-bench probe" }
+  - { date: "2027-01-01", item: "FRC（质量档）", result: "1080p 30.6ms / 4K 106.5ms", cmd: "flowlight-bench probe" }
+  - { date: "2027-01-01", item: "MetalFX Spatial", result: "1080p→4K 3.43ms（bench 4.5ms 含等待）", cmd: "flowlight-bench metalfx" }
+  - { date: "2027-01-01", item: "MetalFlow 端到端", result: "1080p 12.3ms / 4K 12.9ms（空闲时）", cmd: "flowlight-bench flowtest" }
+  - { date: "2027-01-01", item: "画质 PSNR 全局平移", result: "blend 40.15 / LLFI 47.56 / MetalFlow 56.44 dB", cmd: "flowlight-bench quality" }
+  - { date: "2027-01-01", item: "画质 PSNR 遮挡场景", result: "blend 40.43 / LLFI 47.32 / MetalFlow 40.83 dB；边界带 29.4 dB", cmd: "flowlight-bench quality" }
+  - { date: "2027-01-01", item: "画质 PSNR 遮挡（带纹理前景，真实内容）", result: "blend 47.89 / LLFI 47.68 / MetalFlow **53.21 dB**（v1 时 48.72）；边界带 42.99 dB（v1 37.67）", cmd: "flowlight-bench quality（画质评测 3）" }
+  - { date: "2027-01-01", item: "画质 PSNR 平移（v4 后）", result: "MetalFlow 57.32 dB（v1 56.44）", cmd: "flowlight-bench quality" }
+  - { date: "2027-01-01", item: "光流场诊断（无纹理 vs 带纹理前景）", result: "无纹理方块内 fwd.x≈0.2 格（应为 1.0）→ 光流估不出；带纹理前景 fwd.x=1.00 / bwd.x=-1.00 正确", cmd: "flowlight-bench quality（flow 网格打印）" }
+  - { date: "2027-01-01", item: "10-bit P010 插帧 PSNR（v4 后）", result: "平移 58.65 dB · 带纹理遮挡 51.46 dB（边界带 40.33）—— 修 10-bit 输入纹理 bug 前只有 13.05 dB", cmd: "flowlight-bench quality10" }
+  - { date: "2027-01-01", item: "录制音画同步", result: "闪光帧 vs 音频脉冲：样本计数 -15.0 ms（偏移）→ hostTime 对齐 0.0 ms", cmd: "flowlight-bench avsync" }
+  - { date: "2027-01-01", item: "自动分段 + .partial 恢复", result: "segmentSeconds=1.0 录 3.3s → rec.mp4 / _seg002 / _seg003 / _seg004；.partial 被移到 recovered/", cmd: "flowlight-bench segtest" }
+  - { date: "2027-01-01", item: "能力探测缓存", result: "冷（实跑）2833 ms → 热（缓存）0.2 ms；键 = OS build + GPU 型号", cmd: "FL_SUPPORT_DIR=/tmp/fl-support flowlight-bench capcache" }
+  - { date: "2027-01-01", item: "重复帧/切镜阈值校准（4×4 块平均 MAD）", result: "相同 0.00 · 噪声σ=2 0.59 · σ=4 1.12 · 1px 1.64 · 2px 3.15 · 8px 11.52 · 切镜 52.4 ⇒ 阈值 1.2 / 18", cmd: "flowlight-bench thresholds" }
+  - { date: "2027-01-01", item: "soak 10 分钟（1080p LLFI 2×）", result: "出 60fps（中位）· 丢 0 · 插帧 p50 15.3ms（max 17.4）· CPU 30% · 内存 241→248MB 平（第 8 分钟一次瞬态 290 → 回落到 268）", cmd: "/tmp/soak.sh（每 2s 采 HUD 日志）" }
+  - { date: "2027-01-01", item: "10-bit 路径耗时（flowtest10）", result: "1080p 14.3–15.9ms · 4K 17.1–18.7ms —— 与 8-bit（15.4 / 17.1）持平，无需优化", cmd: "flowlight-bench flowtest10" }
+  - { date: "2027-01-01", item: "P5 打包产物", result: "dist/FlowLight.app 2.6MB · codesign --verify --strict 通过 · plutil -lint OK · 启动出 56–57fps 丢 0", cmd: "Scripts/make-app.sh && dist/FlowLight.app/Contents/MacOS/FlowLight" }
+  - { date: "2027-01-01", item: "HDR 色调映射数值走查（PQ→SDR）", result: "1nit→0.05 · 10nit→0.24 · 100nit→0.80 · 203nit→0.91 · 1000nit→0.99（ACES 近似 + gamma2.2）", cmd: "python 数值验证（白点 203 nits）" }
+  - { date: "2027-01-01", item: "App 冒烟 1080p", result: "LLFI 2× 出 58–60fps · p50 17.7–18.0ms · 丢 0", cmd: "timeout 10 /tmp/fl-build/debug/FlowLight" }
+  - { date: "2027-01-01", item: "App 冒烟 4K", result: "MetalFlow 2× 出 60fps · p50 16.9–17.1ms · 丢 0（需 FL_TEST_FORMAT=4k）", cmd: "FL_TEST_FORMAT=4k ..." }
+  - { date: "2027-01-01", item: "App 冒烟 P010 10-bit 插帧", result: "MetalFlow 2× 出 59fps · p50 18.8–19.1ms · 丢 1（启动）", cmd: "FL_TEST_FORMAT=hdr ..." }
+  - { date: "2027-01-01", item: "App 冒烟 720p + MetalFX", result: "出 59fps · p50 3.5ms · MetalFX 60 帧/秒", cmd: "FL_TEST_FORMAT=720p ..." }
+  - { date: "2027-01-01", item: "录制落盘", result: "HEVC hvc1 / ProRes apch / apcn / BGRA 帧 全 OK；含 AAC 音轨（vide+soun 两轨）", cmd: "flowlight-bench recordtest / FL_AUTORECORD=1" }
+  - { date: "2027-01-01", item: "音频管线", result: "96000 样本 → 67584 帧；underrun 131（启动）；RMS 0.120", cmd: "flowlight-bench audiotest" }
+  - { date: "2027-01-01", item: "节拍延迟成因（间隔扫描）", result: "LLFI 1080p 2× 间隔 0/2/4/8/16/33ms → p50 11.7/12.5/14.5/15.9/20.3/20.4ms（单调、~16ms 饱和）；线程唤醒仅 0.01ms", cmd: "flowlight-bench rate llfi 1920 1080 30 2 2 <gapMs>" }
+  - { date: "2027-01-01", item: "节拍延迟缓解实验（33ms 间隔）", result: "基线 19.6ms · CPU 保温 15.1ms（有效）· GPU 保温 20.0ms（无效）· 高 QoS 19.4ms（无效）", cmd: "flowlight-bench rate llfi 1920 1080 30 2 2 33 [cpu|gpu|qos]" }
+  - { date: "2027-01-01", item: "App 4K 30→60 复测（真实节拍）", result: "MetalFlow 2× 出 59fps · p50 20.2ms · 丢 2（启动）· CPU 40% · 内存 842MB", cmd: "FL_TEST_FORMAT=4k timeout 14 /tmp/fl-build/debug/FlowLight" }
+  - { date: "2027-01-01", item: "单测", result: "37 tests, 0 failures", cmd: "swift test" }
+  - { date: "2027-01-01", item: "吞吐 60→120", result: "LLFI 14.2ms / MetalFlow 4K 24ms vs 预算 8.33ms → 不可行（已自动直通保护）", cmd: "flowlight-bench rate" }
+  - { date: "2027-01-01", item: "刷新率匹配", result: "4K@160Hz 可选 30/50/60/120/144/160；目标 30/60→120Hz，24→144Hz", cmd: "flowlight-bench modes" }
+
+known_issues:
+  - id: occlusion_quality
+    sev: low            # 2027-01-01 19:30 大幅改善（v4 候选光流选择 + 基准修正）
+    desc: "遮挡边界带（±12px）质量：带纹理前景 42.99 dB（v1 时 37.67）；纯白无纹理前景 30.81 dB"
+    cause: "① 1/8 分辨率光流在物体边界被格子平均（0 与 1 格混成 0.5）→ 前后向一致性判失败 → 回退线性混合 → 鬼影；② 旧基准用的纯白方块**没有纹理**，VTOpticalFlow 根本估不出它的运动（实测 fwd.x 只有 0.2 格而不是 1.0）"
+    fixed: "v4「候选光流选择」：对不一致/光流不连续的像素，取邻域 5 个低分辨率光流候选，选「让 prev-warp 与 cur-warp 亮度最一致」的那个（1 遍亮度比较选赢家，颜色只算一次）。平移 56.44→57.32、带纹理遮挡 48.72→53.21、无纹理遮挡 40.83→42.21；代价 ≈0（flowtest 1080p 15.9→15.2ms、4K 15.5→14.6ms，机器噪声内）"
+    tried: "v2 warp 位置一致性+可见性选择（36.1，更差）；v3 联合双边 flow 上采样（40.35）；全分辨率 flow 细化 ±4px/3x3 SAD（+0.5dB 但 3.6–10× 慢，默认关 refineRange=0）；9 候选版（+1.0dB 带纹理 54.23，但 +1–3ms，App 4K 掉帧更多 → 取 5 候选）"
+    workaround: "≤1080p 仍优先 LLFI（47.3，比 MetalFlow 无纹理场景稳）；无纹理纯色物体是光流法的固有短板"
+    todo: "v4 还没移植到 10-bit（warp_blend_p010）路径"
+  - id: paced_latency
+    sev: low            # 已查清（2027-01-01 19:25）
+    desc: "节拍式调用（按源帧率间隔提交）比背靠背慢：LLFI 1080p 2× 11.6→20.9ms；4K MetalFlow 18.5→29.1ms"
+    cause: "调用间隙 ≥16ms 后降频（CPU/引擎 DVFS）。间隔扫描 0/2/4/8/16/33ms → p50 11.7/12.5/14.5/15.9/20.3/20.4ms（单调、~16ms 饱和）；延迟分解显示线程唤醒只占 0.01ms，全部慢在处理里；GPU 保温（每 4ms 一次 blit）无效（20.0ms）；CPU 保温（另起线程自旋）有效（19.6→15.1ms）；调用线程提 QoS 无效（19.4ms）"
+    workaround: "不用处理：App 里 CPU ~40% 一直在干活，实测 4K MetalFlow 30→60 p50 20.2ms（空闲 bench 节拍模式 29.1ms）< 33.3ms/源帧预算，出 59fps 丢 2（启动）。★ 基准要用 rate 的节拍模式看真实值，flowtest 的背靠背数字偏乐观"
+  - id: hdr_tone_mapping
+    sev: low
+    desc: "PQ→SDR 色调映射已做（P1-2）；HDR 线性 rgba16Float+MetalFX+EDR 已实现待构建/观感验证（2027-01-01 21:00 缪）"
+  - id: hdr_interp_partial
+    sev: low
+    desc: "10-bit P010 插帧已做 PSNR（quality10：58.65/51.46 dB）+ flowtest10 耗时持平；真 HDR 源未验（无采集卡）"
+  - id: uvc_untested
+    sev: high
+    desc: "无采集卡：UVC 采集/格式协商/UVC 音频/热插拔/真实延迟全部未真机验证"
+  - id: capability_cache_missing
+    sev: low
+    desc: "已修复：CapabilityCache 按 OS build+GPU 缓存（冷 2833ms→热 0.2ms）"
+  - id: thresholds_uncalibrated
+    sev: low
+    desc: "已校准：4×4 块平均 MAD，阈值 1.2/18（thresholds 基准）；真实内容仍待采集卡验证"
+  - id: soak_untested
+    sev: medium
+    desc: "40 分钟 soak 已验证内存持平丢 0；8h soak 未做。VTProcessorPool 每次 prepare 新建并永久保留（对象数=切源次数）"
+  - id: record_av_sync
+    sev: low
+    desc: "已修复：appendAudio hostTime 对齐，实测偏移 -15.0ms→0.0ms（avsync）；真采集卡音轨未验"
+  - id: swift5_language_mode
+    sev: low
+    desc: "包内用 swiftLanguageMode(.v5)；设计写 Swift 6 严格并发，迁移未做"
+  - id: present_latency_net
+    sev: low
+    desc: "HUD「呈现延迟(超Δ)」p50 ~7.5–10ms（Δ=1/源帧率 已扣除）"
+
+pitfalls:
+  - "VTFrameProcessor 不能在 vtframeprocessor-queue 上释放：dealloc → endSession → dispatch_sync 自身 → SIGTRAP（EXC_BREAKPOINT）。→ 永不释放（VTProcessorPool.fresh 永久保留）"
+  - "同一 VTFrameProcessor endSession 后再 startSession → SIGSEGV。→ 一次会话用到进程退出"
+  - "复用同一 VTFrameProcessor 处理不同内容 → 光流状态污染（遮挡 PSNR 40.8→36.1）。→ 每次 prepare 新建"
+  - "VTOpticalFlow 带时序状态：先喂垃圾/零帧做 warm-up 会让后续真实帧对算错（fwd 1.0→1.6，PSNR 55→39）。→ 不要 warm-up"
+  - "VTOpticalFlow 输入必须是 64RGBAHalf；喂 NV12 会得到噪声"
+  - "flow 单位 = flow 网格像素（1/8），不是输入像素；非 16:9 会被 letterbox 到 4:3 网格 → 用 scaleX/scaleY 换算"
+  - "CAMetalDisplayLink preferredFrameRateRange=60 在 160Hz 屏会落到 53.3Hz → 设 preferred=120 走 160Hz"
+  - "160Hz 屏 + 30fps 源自动选有理倍率 4×（120fps）→ 1080p LLFI 4× 35ms > 33ms 预算 → 掉 67 帧 → 自动有理倍率已禁用"
+  - "60fps 源 2×→120fps 每帧预算 8.33ms，LLFI 12ms/MetalFlow 15–20ms 跟不上 → 自动模式 60fps 源直通"
+  - "FrameAnalysis 对 P010 要按 16-bit 读亮度（取高 8 位）；按 8-bit 读会误判重复帧 → 不插帧"
+  - "AVAssetWriterInputPixelBufferAdaptor 不能在 startWriting 之后创建 → 在 start() 里按 Config.pixelFormat 建"
+  - "Recorder.finish 里不能用 weak self：调用方立刻置 nil 会释放 recorder，文件停在 .partial"
+  - "录制 PTS 要减首帧 PTS（否则成片前面有空白）"
+  - "SwiftPM 在沙箱里要 --disable-sandbox --scratch-path /tmp/fl-build；重启后 /tmp 清空要重建"
+  - "swift build --show-bin-path 也要带 --scratch-path（否则拿到的路径不对）；release 构建 13 秒"
+  - "系统 python3 没有 PIL（画图标用 bundled python：dsh-primary-runtime/.../python/bin/python3）"
+  - "★ 屏幕锁定 / 显示器睡眠时 CAMetalDisplayLink 不 tick → HUD 显示「出 0 fps」但插帧 p50 正常（17ms）。这不是 bug：解锁后恢复。做 App 冒烟前先确认没锁屏（CGSSessionScreenIsLocked）"
+  - "★ 10-bit（P010）插帧曾经「能跑但全错」：warp() 里无条件用 nv12Textures（r8Unorm）取 P010 输入 → 0..255 的值被 ×1023 → PSNR 13 dB。10-bit 必须用 p010Textures（r16Unorm/rg16Unorm）。冒烟只看 fps 是发现不了的，必须有 PSNR 基准（quality10）"
+  - "录制音轨 PTS 别用样本计数从 0 开始：第一块音频往往比第一帧视频晚 10–20ms 到 → 音画整体偏移（实测 -15.0ms）。要用 hostTime 对齐（Recorder.appendAudio(_:hostTime:)）"
+  - "AVAssetWriter 的 .partial 没有 moov，崩溃后无法修复成可播放文件 → 只能保留（移到 recovered/）+ 靠自动分段把损失限制在一段"
+  - "沙箱里写 ~/Library/Application Support 会被拒（能力缓存/设置写不进去）→ 用 FL_SUPPORT_DIR 覆盖到 /tmp 做测试"
+  - "★ 画质基准的遮挡场景原来是**纯白无纹理方块** → VTOpticalFlow 估不出它的运动（fwd.x 只有 0.2 格而不是 1.0 格）→ 分数被压在 40.8 dB。换成带纹理前景后同一个内核是 48.7 dB。做 flow 类评测必须给运动物体加纹理（见 makeTexturedSquareFrame / 画质评测 3）"
+  - "VTOpticalFlow 的 flow 单位是「1/8 网格像素」：8px 位移 = 1.0 格；用 scaleX/scaleY（= 8 或 16）换算到全分辨率像素"
+  - "磁盘曾被 Infuse 的 46GB 临时缓存占满（/private/var/folders/.../T/FileCache），只剩 218MB → 退出 Infuse/重启恢复"
+
+changelog:
+  - date: "2027-01-01"
+    summary: "调研 + 设计 + P0–P4 开发 + 画质迭代（本文件首次创建）"
+    items:
+      - "调研报告 / 落地方案 / M4 清单 / 概要设计 / 详细设计（5 份 docx+pdf+md）"
+      - "P0 骨架：SwiftPM 4 target、类型、FrameRatePlanner、CapabilityProbe、UVC/TestPattern 采集、Metal 预览"
+      - "P1：PresentationScheduler、FrameAnalysis、LLFIBackend、HUD、PipelineCoordinator"
+      - "P2：MetalFlowBackend（VTOpticalFlow + warp_blend）、MetalFXUpscaler、BGRA 预览"
+      - "P3：HUD 浮层、菜单/快捷键、全屏、源菜单、热插拔、MetalFX 接入、重复 tick 跳过重绘"
+      - "P3b：AVSyncClock、AudioPipeline、AudioCaptureService"
+      - "P4：Recorder（HEVC/ProRes + AAC 音轨）、Screenshot、设置持久化、能力自检"
+      - "FR 补齐：ScreenCaptureSource、多显示器、插帧模式菜单、降级看门狗、权限引导、诊断导出、显示输出录制、设备档案、置顶小窗、音频偏移、P010 直通 + EDR"
+      - "画质：PSNR 基准（平移/遮挡）、sigma 2→4、修复 warm-up 污染、v2/v3 内核试验后回退 v1"
+      - "核心：VTProcessorPool.fresh、有理倍率相位、BGRA 录制、遥测（GPU/CPU/内存/呈现延迟）"
+      - "P0：rate 基准、60fps→120 自动直通保护、呈现延迟扣 Δ、DisplayModeController 刷新率匹配、AudioPipeline 漂移重采样、P010 10-bit 插帧（p010_to_rgba_half + warp_blend_p010）"
+
+  - date: "2027-01-01"
+    summary: "P0 #2 节拍式调用延迟查清（DVFS 降频，非 bug）；rate 基准加节拍/背靠背/保温对比 + 延迟分解"
+    items:
+      - "rate 基准新增第 8 参 paceMs（-1 按节拍 / 0 背靠背 / >0 固定间隔 ms）与第 9 参保温实验（cpu|gpu|qos）"
+      - "延迟分解：submit→回调（处理）与 回调→调用线程醒来（唤醒）分别统计 → 唤醒 0.01ms，慢的都在处理里"
+      - "间隔扫描 0/2/4/8/16/33ms → 11.7/12.5/14.5/15.9/20.3/20.4ms：单调、~16ms 饱和 ⇒ 调用间隙降频（DVFS）"
+      - "缓解实验：CPU 保温 19.6→15.1ms 有效；GPU 保温无效；提高调用线程 QoS 无效 ⇒ 不是 GPU DVFS、不是线程唤醒"
+      - "结论：App 内 CPU ~40% 一直在干活，4K MetalFlow 30→60 p50 20.2ms < 33.3ms 预算（出 59fps，丢 2 为启动）⇒ 4K 30→60 可行；基准要看节拍模式数字"
+
+  - date: "2027-01-01"
+    summary: "P0 #1 遮挡画质：v4「候选光流选择」内核 + 发现旧基准的遮挡场景是纯白无纹理方块（光流根本估不出）"
+    items:
+      - "诊断：dump 1/8 光流场 → 无纹理白方块内 fwd.x 只有 0.2 格（应为 1.0）⇒ 光流法固有短板，不是合成公式的问题"
+      - "新增 画质评测 3：带纹理前景方块（makeTexturedSquareFrame），真实内容；flow 1.00/-1.00 正确"
+      - "v4 内核：对「前后向不一致 或 邻域光流不连续（maxDev>0.75）」的像素，取邻域 5 个低分辨率光流候选，选「prev-warp 与 cur-warp 亮度最一致」的；两遍（先亮度选赢家，再算颜色）"
+      - "结果：平移 56.44→57.32 · 带纹理遮挡 48.72→53.21（边界带 37.67→42.99）· 无纹理遮挡 40.83→42.21"
+      - "代价 ≈0（flowtest 1080p 15.9→15.2ms、4K 15.5→14.6ms，在机器噪声内）；9 候选版 +1.0dB 但 +1–3ms、App 4K 掉帧更多 → 取 5 候选"
+      - "MetalFlowBackend 加 debugDumpFlow（把一帧光流抓到 CPU）；bench 打印边界行 flow 网格值"
+      - "App 冒烟：1080p LLFI 出 59fps 丢 0；4K MetalFlow 出 58fps p50 18–21ms（机器 load≈3，掉帧数与 v1 相当）；P010 出 58fps"
+
+  - date: "2027-01-01"
+    summary: "P1 六项：10-bit 插帧修 bug + 移植 v4、录制音画同步/自动分段/.partial 恢复、能力缓存、阈值校准、HDR 色调映射、soak"
+    items:
+      - "P1-1 修 10-bit 大 bug：warp() 里 P010 输入错用 nv12Textures（r8Unorm）→ 10-bit 输出全错（PSNR 13.05 dB）；改 p010Textures 后 58.65 / 51.46 dB。同时把 v4 候选光流选择移植到 warp_blend_p010；新增 flowlight-bench quality10"
+      - "P1-3a 音画同步：Recorder.appendAudio(_:hostTime:) 用采集时刻对齐视频时间轴；AudioCaptureService.onSamples 带上 hostTime；实测偏移 -15.0ms → 0.0ms（avsync）"
+      - "P1-3b 自动分段：Config.segmentSeconds（默认 600s），到点自动收尾开下一段 _segNNN；onSegmentFinished 回调；segtest 验证"
+      - "P1-3c .partial 恢复：启动时 Recorder.recoverLeftovers() 把残留 .partial 移到 recovered/ 并 NSLog"
+      - "P1-5 能力缓存：CapabilityCache（OS build + GPU 为键），菜单自检走缓存（0.2ms），新增「重新探测能力」"
+      - "P1-4 阈值校准：FrameAnalysis 改为 4×4 块平均采样（压噪声），阈值 0.8→1.2；新增 thresholds 基准 + 4 个单测"
+      - "P1-2 HDR 色调映射：fmain_p010_tonemap（PQ EOTF → 203nit 参考白 → ACES 近似 → gamma 2.2）+ 菜单开关"
+      - "P1-6 soak：10 分钟 1080p LLFI 连续跑，每 20s 采样 RSS/CPU（见 verified）"
+
+  - date: "2027-01-01"
+    summary: "P5 打包（.app bundle + Info.plist + 图标 + ad-hoc 签名）；10-bit 路径耗时核实（与 8-bit 持平）；HDR 色调映射设置持久化；40 分钟 soak"
+    items:
+      - "P5：Scripts/make-app.sh（release 构建 → dist/FlowLight.app）；Info.plist（com.flowlight.app、LSMinimumSystemVersion 26.0、NSCameraUsageDescription/NSMicrophoneUsageDescription）；Scripts/make-icon.py 生成 AppIcon.icns；ad-hoc codesign + 校验"
+      - "P1-4 追加：flowtest10 基准 → 10-bit 路径 1080p 14.3–15.9ms / 4K 17.1–18.7ms，与 8-bit 持平；试过把候选搜索提到 2×2 块级（采样 40→10），PSNR 58.65→55.41 反而变差 → 回退（保留逐像素）"
+      - "P1-2 追加：HDRSettings（toneMapEnabled / whiteNits 203 / exposure 1.0）进 AppSettings 并持久化；preview 启动时应用"
+      - "soak：40 分钟 1080p LLFI（caffeinate 防锁屏），内存 241→245MB 持平、出 60fps、丢 0"
+      - "HDR + MetalFX：P010 先渲到 bgra8 中间纹理再走公共路径（之前直接渲 drawable，绕过超分）；新增 FL_WINDOW=WxH 调试环境变量（本机 drawable 只有 ~1258x921，1080p 源测不到超分）"
+      - "单测 +3（44 total）：分段命名（含剥 _segNNN）、能力缓存读写、HDR 设置默认值"
+
+  - date: "2027-01-01"
+    summary: "缪接手 2/3/4：记录对齐 + HDR 线性 MetalFX 超分 + UI 产品化（代码备好，未在 Mac 构建验证）"
+    items:
+      - "阻塞如实记：Mac 电脑操作与文件写入审批均超时未答（用户未点卡）；外接盘「其它」空间不足（1MB 都拷不进，疑 Infuse 缓存又满）。源码备份在 ~/Desktop/FlowLight-Sources-backup-20270101-2050，修改文件备在云电脑 ~/workspace/flowlight-takeover/modified/，落盘+构建待审批"
+      - "记录对齐：README/HANDOFF 单测 37→44、删过时 known_issues（能力缓存/阈值/音画同步/色调映射均已修复）、app_icon todo→done；v1.13.0-panel 版本串不在源码里（截图与源码不一致，UI 版本标 1.14.0）"
+      - "HDR+MetalFX：MetalFXUpscaler 格式感知（bgra8 perceptual / rgba16Float linear）；新着色器 fmain_p010_linear（PQ→尼特→线性 sRGB，1.0=203nit）；MetalPreviewView 按帧切 drawable 格式（HDR rgba16Float+EDR+extendedLinearSRGB / SDR bgra8+sRGB），失败降级线性采样或 bgra8 不黑屏；hdrChainLabel 遥测进状态栏/画质区"
+      - "UI 产品化：RootView 深色专业风（源分组+SF Symbols、无卡引导卡、HUD 卡、REC 胶囊、录制大按钮、状态栏链路+版本）；AppModel 加 hasCaptureCard/hdrChain/SourceKind；AppDelegate 深色外观+透明标题栏、菜单选源同步侧栏、热插拔刷新侧栏"
+      - "未验证：swift build/test、App 冒烟、HDR 测试图案观感、UI 截图——全部待用户在 Mac 点审批后跑（命令见云电脑 flowlight-takeover/APPLY.md）"
+
+  - date: "2027-01-01"
+    summary: "MetalFX 真放大验证优化 + HDR 观感可调（SSH 命令行构建验证）"
+    items:
+      - "根因：预览 drawable scale=1，2560 窗口预览区 1258x926 < 1080p 源，MetalFX 永不触发。MetalPreviewView layout 按 backingScaleFactor 出图（scale2 → drawable 2516x1852，fit 2516x1414），等比呈现留黑边不拉伸；宽高比一致直写 drawable，否则放大到等比中间纹理再 blit"
+      - "bench metalfx 扩展真放大校验：SDR 1080p→2560x1440 p50 1.61ms / →4K 2.52ms，HDR rgba16Float linear 1080p→2560x1440 1.92ms / →4K 2.71ms，读回亮块 220 / R=2.00 高光保留"
+      - "app 冒烟（与用户旧实例双开争资源）：SDR MetalFX 计数 617、GPU 2.3ms；HDR 计数 524、GPU 2.2ms、丢 4；色调映射链路 MetalFX 317。双开时插帧 p50 被拖到 17.8-28ms，单开数字待关旧实例后复测"
+      - "HDR 可调：参考白 80-400nit（默认203）/ 峰值 400-4000nit（默认1000，软肩）/ 曝光 0.5-2.0 / 预设柔和160/600·标准203/1000·明亮300/2000，右侧 HDR 观感区滑杆实时生效并持久化；HDRSettings.peakNits 旧 settings 兼容解码"
+      - "HDR 测试图案：上滚动渐变 0-1000nit + 下高光块 50/100/203/400/1000/2000/4000nit + 203nit 移动方块"
+      - "build 成功仅警告，44 tests 全过；新版以 /tmp/fl-user2/FlowLight 启动（HDR 图案），用户旧实例 PID 55017 未动"
+
+  - date: "2027-01-01"
+    summary: "HDR 出帧节拍修复：出 37→59fps，重复计数归零"
+    items:
+      - "根因：HDR 平滑渐变+小方块真实运动 MAD 仅 0.77 < 重复阈值 1.2，73% 源帧对被判重复跳过插帧；且重复/切镜不占相位槽，出帧掉到 37fps、重复 tick +115/s"
+      - "PresentationScheduler：重复/切镜/缓冲不足时相位槽填上一帧保 60fps 节拍；相位每对推进；repeated 只算错过节拍（>2.5 输出间隔），160Hz 正常保持 tick 不再虚高；FL_PERF_LOG 加 sched 诊断行（dup/cut/madAvg）"
+      - "FrameAnalysis：重复阈值 1.2→0.5 且加 maxDiff<6 局部运动判据（MAD 稀释局部运动）；P010 补 4x4 块平均与 NV12 校准一致"
+      - "HDR 测试图案：渐变滚动 8→16px/帧，方块 4→12px/帧"
+      - "实测 HDR 1080p30：入30/出59fps，插帧 802/810 对，p50 10.0ms，丢1，重复0；SDR 出59。46 tests 全过。备份 Sources.bak-present-20270101-2324"
+      - "注意：一轮冒烟启动丢帧尖峰触发 watchdog 降级直通（重跑正常），watchdog 启动敏感性待观察"
+
+next:
+  - { id: 1, prio: P1, item: "落盘缪的修改并构建验证：先清外接盘空间+点审批 → swift build/test → FL_TEST_FORMAT=hdr + FL_WINDOW=2560x1440 跑 HDR 线性超分，人工确认观感（高光/参考白/切源不黑屏）" }
+  - { id: 2, prio: P1, item: "无纹理纯色物体的遮挡（光流固有短板）：确认接受，或加静态物体兜底" }
+  - { id: 3, prio: P1, item: "soak 8h（现在 40 分钟已验证内存持平）" }
+  - { id: 4, prio: P2, item: "P5 收尾：Developer ID 签名 + notarytool 公证（需证书）、DMG、兼容矩阵（M1–M4 / macOS 26.x）、Beta" }
+  - { id: 5, prio: P2, item: "采集卡真机验证（UVC/音频/热插拔/延迟 p50 p99）—— 无硬件 blocked" }
+  - { id: 6, prio: P2, item: "UI 产品化已改（深色/分组/引导/链路读数）：构建后截图验收桌面不挤、引导卡、录制态；遥测图表未做" }
+
+files_hint:
+  kit: "Sources/FlowLightKit/{Core,Scheduling,Capability,Capture,Interpolation,Upscaling,Audio,Recording,Settings,Diagnostics}"
+  app: "Sources/FlowLightApp/{AppDelegate,AppModel,RootView,MetalPreviewView,PipelineCoordinator,HUDView,ShaderSource,main}"
+  bench: "Sources/FlowLightBench/main.swift"
+  tests: "Tests/FlowLightTests（46）"
+  docs_scripts: ".build/md2docx.py（md → docx 排版脚本，用 --scratch 方式跑 python）"
