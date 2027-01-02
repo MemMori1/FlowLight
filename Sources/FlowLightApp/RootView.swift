@@ -102,6 +102,20 @@ struct RootView: View {
         DispatchQueue.main.asyncAfter(deadline: .now() + FL.chromeIdleSeconds, execute: work)
     }
 
+    /// 引擎二选一绑定：auto 视为光流（行为一致）；选 RIFE 自动切 2×，
+    /// 否则 3×/4×/自适应下 RIFE 会静默回退光流，看起来像没生效。
+    private var engineSelection: Binding<String> {
+        Binding(
+            get: { model.interpEngine == "rife" ? "rife" : "opticalFlow" },
+            set: { value in
+                model.interpEngine = value
+                if value == "rife", model.interpolationMode != "x2" {
+                    model.interpolationMode = "x2"
+                }
+            }
+        )
+    }
+
     private var selectedSource: SourceItem? {
         model.sources.first { $0.id == model.selectedID }
     }
@@ -120,6 +134,12 @@ struct RootView: View {
                 )
                 .help("插帧模式")
                 .accessibilityLabel("插帧模式")
+                SegmentedControl(
+                    options: [("opticalFlow", "光流"), ("rife", "RIFE")],
+                    selection: engineSelection
+                )
+                .help("插帧引擎：光流（LLFI / MetalFlow）/ RIFE 神经插帧（仅 2× SDR，选它自动切 2×）")
+                .accessibilityLabel("插帧引擎")
                 groupDivider
                 fpsButton
                 recordButton
