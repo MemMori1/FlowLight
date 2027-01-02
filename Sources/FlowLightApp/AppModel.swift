@@ -163,6 +163,17 @@ final class AppModel: ObservableObject {
     var onGlobalHotkeysEnabled: ((Bool) -> Void)?
     var onHotkeyChange: ((String, HotkeyBinding?) -> Void)?
     var onOpenSettings: (() -> Void)?
+    /// 裁剪模式（off/auto/ratio16x9/ratio4x3/fill）与采集隐藏光标
+    @Published var cropMode: String = "off" {
+        didSet { if !suppress { onCropMode?(cropMode) } }
+    }
+    @Published var hideCursor: Bool = true {
+        didSet { if !suppress { onHideCursor?(hideCursor) } }
+    }
+    /// 当前裁剪读数（如「自动黑边 · 1920×800」），设置页显示
+    @Published var cropLabel: String = "不裁剪"
+    var onCropMode: ((String) -> Void)?
+    var onHideCursor: ((Bool) -> Void)?
 
     /// 程序化赋值时不触发回调。
     var suppress = false

@@ -36,6 +36,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var profileKeyBySourceID: [String: String] = [:]
     private var profileNameBySourceID: [String: String] = [:]
     private var applyingProfile = false
+    private var suppressCursorRestart = false
     private var lastInterpBeforeOff = "auto" 
     private var settings = AppSettings.default
     // 同空间沉浸式全屏状态（不用原生全屏空间，防源窗口离屏节流）
@@ -109,6 +110,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             model.replayEnabled = settings.recording.replayEnabled
             model.replaySeconds = settings.recording.replaySeconds
             model.profileAutoApply = settings.profileAutoApply
+            model.cropMode = settings.cropMode.rawValue
+            model.hideCursor = settings.hideCursor
             model.globalHotkeysEnabled = settings.shortcuts.globalEnabled
             model.hotkeyBindings = self.settings.shortcuts.bindings
             model.appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? model.appVersion
@@ -141,6 +144,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSLog("FlowLight: FL_FILTER=%@（冒烟覆盖）", raw)
         }
         applyFiltersToPreview()
+        // 冒烟覆盖：FL_CROP=off|auto|ratio16x9|ratio4x3|fill / FL_HIDE_CURSOR=0|1（不落盘）
+        if let raw = env0["FL_CROP"], CropMode(rawValue: raw) != nil {
+            model.setWithoutCallbacks { model.cropMode = raw }
+            NSLog("FlowLight: FL_CROP=%@（冒烟覆盖）", raw)
+        }
+        if let raw = env0["FL_HIDE_CURSOR"] {
+            model.setWithoutCallbacks { model.hideCursor = raw != "0" }
+            NSLog("FlowLight: FL_HIDE_CURSOR=%@（冒烟覆盖）", raw)
+        }
         wireModel()
 
         window.makeKeyAndOrderFront(nil)
@@ -153,6 +165,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         coordinator.recordingBitrateMbps = settings.recording.bitrateMbps
         coordinator.replayEnabled = settings.recording.replayEnabled
         coordinator.replaySeconds = settings.recording.replaySeconds
+        coordinator.hideCursor = model.hideCursor
+        coordinator.cropMode = CropMode(rawValue: model.cropMode) ?? .off
+        coordinator.onCropRectChanged = { [weak self] rect in
+            guard let self else { return }
+            preview.cropRect = rect
+            model.cropLabel = coordinator.cropLabel
+        }
         // 冒烟覆盖：FL_REPLAY=1 启动即开回溯（不落盘，见 saveSettings）
         if ProcessInfo.processInfo.environment["FL_REPLAY"] != nil {
             coordinator.replayEnabled = true
@@ -245,7 +264,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         if env["FL_AUTOSHOT"] != nil {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in self?.screenshot() }
+            let delay = env["FL_AUTOSHOT_DELAY"].flatMap(Double.init) ?? 2.5
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in self?.screenshot() }
         }
     }
 
@@ -343,6 +363,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             registerGlobalHotkeys()
         }
         model.onOpenSettings = { [weak self] in self?.openSettings() }
+        model.onCropMode = { [weak self] raw in
+            guard let self, let mode = CropMode(rawValue: raw) else { return }
+            coordinator.setCropMode(mode)
+            preview.cropRect = coordinator.displayCropRect
+            preview.invalidate()
+            model.cropLabel = coordinator.cropLabel
+            saveSettings()
+        }
+        model.onHideCursor = { [weak self] on in
+            guard let self else { return }
+            coordinator.hideCursor = on
+            saveSettings()
+            // showsCursor 是流配置，改了要重建流；采集卡/测试源不适用不重启。
+            // 选源时套用配置文件触发的改动由紧接着的选源生效，不重复重启旧源。
+            if !suppressCursorRestart,
+               coordinator.currentSourceKind == .screen || coordinator.currentSourceKind == .window {
+                coordinator.restartPipeline()
+            }
+        }
     }
 
     // MARK: - 设置中心 / 配置文件 / 全局热键
@@ -398,6 +437,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         prof.filters.animeStrength = model.animeStrength
         prof.filters.denoiseEnabled = model.denoiseEnabled
         prof.filters.denoiseStrength = model.denoiseStrength
+        prof.cropMode = model.cropMode
+        prof.hideCursor = model.hideCursor
         return prof
     }
 
@@ -414,6 +455,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func updateCurrentProfileIfExists() {
         guard !applyingProfile,
               ProcessInfo.processInfo.environment["FL_INTERP"] == nil,
+              ProcessInfo.processInfo.environment["FL_CROP"] == nil,
+              ProcessInfo.processInfo.environment["FL_HIDE_CURSOR"] == nil,
               let key = profileKeyBySourceID[selectedSourceID],
               settings.sourceProfiles[key] != nil else { return }
         let name = profileNameBySourceID[selectedSourceID] ?? settings.sourceProfiles[key]?.name ?? key
@@ -447,6 +490,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         applyFiltersToPreview()
         preview.invalidate()
+        if model.cropMode != prof.cropMode { model.cropMode = prof.cropMode }
+        if model.hideCursor != prof.hideCursor { model.hideCursor = prof.hideCursor }
         if model.codec != prof.codec { model.codec = prof.codec }
         if model.recordSource != prof.recordSource { model.recordSource = prof.recordSource }
         if model.audioOffset != prof.audioOffsetMs { model.audioOffset = prof.audioOffsetMs }
@@ -488,7 +533,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if settings.profileAutoApply,
            let key = profileKeyBySourceID[id],
            let prof = settings.sourceProfiles[key] {
+            suppressCursorRestart = true
             applyProfile(prof)
+            suppressCursorRestart = false
         }
         if id == "test:1080" { coordinator.selectTestPattern(.p1080) }
         else if id == "test:720" { coordinator.selectTestPattern(.p720) }
@@ -665,6 +712,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.statusLine = text.replacingOccurrences(of: "\n", with: "  ·  ")
         model.isRecording = coordinator.isRecording
         model.replayStatus = coordinator.replayStatusText()
+        if preview.bounds.height > 0 {
+            coordinator.targetAspect = Double(preview.bounds.width / preview.bounds.height)
+        }
+        if model.cropLabel != coordinator.cropLabel { model.cropLabel = coordinator.cropLabel }
         model.hdrChain = preview.hdrChainLabel
         ticks += 1
         if ticks % 2 == 0 { coordinator.watchdogTick() }   // FR-06 每秒一次
@@ -851,6 +902,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             settings.filters.denoiseStrength = model.denoiseStrength
         }
         settings.profileAutoApply = model.profileAutoApply
+        if ProcessInfo.processInfo.environment["FL_CROP"] == nil {
+            settings.cropMode = CropMode(rawValue: model.cropMode) ?? .off
+        }
+        if ProcessInfo.processInfo.environment["FL_HIDE_CURSOR"] == nil {
+            settings.hideCursor = model.hideCursor
+        }
         settings.shortcuts.globalEnabled = model.globalHotkeysEnabled
         updateCurrentProfileIfExists()
         try? settings.save(to: settingsURL)
@@ -1072,8 +1129,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func screenshot() {
         guard let frame = preview.lastFrame else { return }
         let url = Screenshot.defaultURL()
-        let ok = Screenshot.save(frame, to: url)
-        NSLog("FlowLight: 截图 %@ %@", ok ? "成功" : "失败", url.path)
+        // 截图与显示一致走裁剪（无裁剪原样）
+        let shot = coordinator.displayCropRect.map { PixelBufferCrop.crop(frame, rect: $0) } ?? frame
+        let ok = Screenshot.save(shot, to: url)
+        NSLog("FlowLight: 截图 %@ %@ %dx%d", ok ? "成功" : "失败", url.path,
+              shot.format.width, shot.format.height)
     }
 
     @objc private func runSelfCheck() {

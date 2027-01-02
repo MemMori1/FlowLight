@@ -70,6 +70,12 @@ public final class TestPatternSource: CaptureSource {
             for y in 0..<h {
                 memcpy(yPtr + y * stride, row, w)
             }
+            // 冒烟：FL_TEST_BARS=1 上下各 140px 黑边（验自动黑边裁剪，不落盘）
+            if ProcessInfo.processInfo.environment["FL_TEST_BARS"] != nil {
+                let bar = 140
+                for y in 0..<min(bar, h) { memset(yPtr + y * stride, 16, w) }
+                for y in max(bar, h - bar)..<h { memset(yPtr + y * stride, 16, w) }
+            }
             // 移动方块（亮度 235，16 的边距）
             let size = 160
             let bx = Int((frameIndex * 4) % Int64(max(1, w - size)))

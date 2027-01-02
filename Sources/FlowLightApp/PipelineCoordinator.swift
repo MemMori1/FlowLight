@@ -87,6 +87,31 @@ final class PipelineCoordinator {
     var recordingSegmentSeconds: Double = 600
     var recordingBitrateMbps: Int = 60
 
+    // 裁剪 + 光标隐藏
+    /// 屏幕/窗口源采集是否带光标（采集卡信号自带光标，不适用）。改动需重启源。
+    var hideCursor = true
+    private(set) var currentSourceKind: CaptureKind?
+    var cropMode: CropMode = .off
+    /// 当前显示裁剪矩形（源像素坐标；nil = 不裁/未识别）。呈现层用它裁，
+    /// 插帧跑全幅不受影响。
+    private(set) var displayCropRect: CropRect?
+    var onCropRectChanged: ((CropRect?) -> Void)?
+    /// 全幅模式的目标宽高比（预览区），App 层 tick 时更新。
+    var targetAspect: Double = 16.0 / 9.0 {
+        didSet {
+            if cropMode == .fill, abs(targetAspect - oldValue) > 0.01 { refreshCropRect() }
+        }
+    }
+    private var cropStabilizer = CropStabilizer()
+    private var lastCropDetectAt: Double = 0
+    private var cropDetecting = false
+    private var cropFirstAdopted = false   // auto 首次采纳后刷新一次回溯尺寸
+    private let cropQueue = DispatchQueue(label: "flowlight.crop.detect", qos: .userInitiated)
+    private let cropPool = CropBufferPool()
+    /// 录制/回溯锁定的裁剪矩形：编码尺寸固定，录制中自动黑边变化不改它。
+    private var recordingCropRect: CropRect?
+    private var replayCropRect: CropRect?
+
     // MARK: - 启动 / 选择源
 
     func start() {
@@ -115,11 +140,12 @@ final class PipelineCoordinator {
 
     func selectDisplay(_ display: SCDisplay) {
         stopCurrent()
-        if watchdogRestart { watchdogRestart = false } else { degradeLevel = 0; detectedSourceFPS = nil; replayBuffer.clear() }
-        let s = ScreenCaptureSource(display: display)
+        if watchdogRestart { watchdogRestart = false } else { degradeLevel = 0; detectedSourceFPS = nil; replayBuffer.clear(); resetCropForNewSource() }
+        let s = ScreenCaptureSource(display: display, hideCursor: hideCursor)
         let fmt = s.availableFormats[0]
         currentDeviceID = s.id
         source = s
+        currentSourceKind = .screen
         sourceLabel = "\(s.displayName) · \(fmt.label)"
         restartAction = { [weak self] in self?.selectDisplay(display) }
         setupPipeline(source: s, format: fmt)
@@ -132,11 +158,12 @@ final class PipelineCoordinator {
 
     func selectWindow(_ window: SCWindow) {
         stopCurrent()
-        if watchdogRestart { watchdogRestart = false } else { degradeLevel = 0; detectedSourceFPS = nil; replayBuffer.clear() }
-        let s = WindowCaptureSource(window: window)
+        if watchdogRestart { watchdogRestart = false } else { degradeLevel = 0; detectedSourceFPS = nil; replayBuffer.clear(); resetCropForNewSource() }
+        let s = WindowCaptureSource(window: window, hideCursor: hideCursor)
         let fmt = s.availableFormats[0]
         currentDeviceID = s.id
         source = s
+        currentSourceKind = .window
         sourceLabel = "窗口 · \(s.displayName) · \(fmt.label)"
         restartAction = { [weak self] in self?.selectWindow(window) }
         setupPipeline(source: s, format: fmt)
@@ -144,7 +171,7 @@ final class PipelineCoordinator {
 
     func selectDevice(_ dev: AVCaptureDevice) {
         stopCurrent()
-        if watchdogRestart { watchdogRestart = false } else { degradeLevel = 0; detectedSourceFPS = nil; replayBuffer.clear() }
+        if watchdogRestart { watchdogRestart = false } else { degradeLevel = 0; detectedSourceFPS = nil; replayBuffer.clear(); resetCropForNewSource() }
         restartAction = { [weak self] in self?.selectDevice(dev) }
         let s = UVCCaptureSource(device: dev)
         let pref = formatPreference?(dev.uniqueID)
@@ -155,18 +182,20 @@ final class PipelineCoordinator {
         onFormatChosen?(dev.uniqueID, fmt.label)
         currentDeviceID = dev.uniqueID
         source = s
+        currentSourceKind = .uvc
         sourceLabel = "\(s.displayName) · \(fmt.label)"
         setupPipeline(source: s, format: fmt)
     }
 
     func selectTestPattern(_ kind: TestPatternKind, reason: String = "手动选择", hdr: Bool = false) {
         stopCurrent()
-        if watchdogRestart { watchdogRestart = false } else { degradeLevel = 0; detectedSourceFPS = nil; replayBuffer.clear() }
+        if watchdogRestart { watchdogRestart = false } else { degradeLevel = 0; detectedSourceFPS = nil; replayBuffer.clear(); resetCropForNewSource() }
         restartAction = { [weak self] in self?.selectTestPattern(kind, reason: reason, hdr: hdr) }
         let s = TestPatternSource()
         let fmt = hdr ? s.availableFormats[4] : s.availableFormats[kind.formatIndex]
         currentDeviceID = nil
         source = s
+        currentSourceKind = .testPattern
         sourceLabel = "测试图案（\(reason)）· \(fmt.label)"
         setupPipeline(source: s, format: fmt)
     }
@@ -280,6 +309,7 @@ final class PipelineCoordinator {
         scheduler = sched
         startTime = MonotonicClock.now()
         currentFormat = format
+        refreshCropRect()
         lastDroppedLate = 0
         lastSkippedBacklog = 0
         planDelayMs = sched.delay * 1000
@@ -307,8 +337,14 @@ final class PipelineCoordinator {
         }
         source.onFrame = { [weak self, weak sched] packet in
             sched?.submit(packet)
-            self?.recorder?.append(packet)
-            if self?.recordSource == .capture { self?.replayBuffer.append(packet) }
+            guard let self else { return }
+            self.maybeDetectBlackBars(packet)
+            if self.recorder != nil {
+                self.recorder?.append(self.croppedForRecord(packet, rect: self.recordingCropRect))
+            }
+            if self.recordSource == .capture, self.replayBuffer.isActive {
+                self.replayBuffer.append(self.croppedForRecord(packet, rect: self.replayCropRect))
+            }
         }
         do {
             try source.start(format: format)
@@ -322,6 +358,93 @@ final class PipelineCoordinator {
         applyReplayConfig()
     }
 
+
+    // MARK: - 裁剪
+
+    private func resetCropForNewSource() {
+        cropStabilizer.reset()
+        cropFirstAdopted = false
+        replayCropRect = nil
+        displayCropRect = nil
+    }
+
+    /// 切换裁剪模式：立即生效（呈现层），不重启管线；回溯按新矩形重配
+    /// （尺寸变了会清回溯缓冲——改模式是用户显式动作，可接受并已在设置里说明）。
+    func setCropMode(_ mode: CropMode) {
+        guard mode != cropMode else { refreshCropRect(); return }
+        cropMode = mode
+        cropStabilizer.reset()
+        cropFirstAdopted = false
+        replayCropRect = nil
+        refreshCropRect()
+        applyReplayConfig()
+        NSLog("FlowLight: 裁剪模式 %@", mode.label)
+    }
+
+    /// 按当前模式/格式重算显示裁剪矩形并通知呈现层。
+    private func refreshCropRect() {
+        guard let fmt = currentFormat else { return }
+        let rect = CropGeometry.rect(mode: cropMode, sourceWidth: fmt.width,
+                                     sourceHeight: fmt.height,
+                                     targetAspect: targetAspect,
+                                     detected: cropStabilizer.current)
+        let newRect: CropRect? = rect.isFull(sourceWidth: fmt.width, sourceHeight: fmt.height)
+            ? nil : rect
+        if newRect != displayCropRect {
+            displayCropRect = newRect
+            NSLog("FlowLight: 裁剪 %@ → %@",
+                  cropMode.label,
+                  newRect.map { "\($0.x),\($0.y) \($0.width)x\($0.height)" } ?? "不裁")
+            onCropRectChanged?(newRect)
+        }
+    }
+
+    var cropLabel: String {
+        guard cropMode != .off else { return "不裁剪" }
+        if let r = displayCropRect { return "\(cropMode.label) · \(r.label)" }
+        return cropMode == .auto ? "自动黑边 · 识别中/无黑边" : cropMode.label
+    }
+
+    /// 自动黑边检测：采集帧节流（0.7s）丢后台队列，不占采集/呈现线程。
+    private func maybeDetectBlackBars(_ packet: FramePacket) {
+        guard cropMode == .auto, !cropDetecting else { return }
+        let now = MonotonicClock.now()
+        guard now - lastCropDetectAt >= 0.7 else { return }
+        lastCropDetectAt = now
+        cropDetecting = true
+        let fmt = packet.format
+        cropQueue.async { [weak self] in
+            let detected = BlackBarDetector.detect(packet.buffer)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.cropDetecting = false
+                guard self.cropMode == .auto,
+                      self.currentFormat?.width == fmt.width,
+                      self.currentFormat?.height == fmt.height,
+                      let detected else { return }
+                let before = self.cropStabilizer.current
+                let after = self.cropStabilizer.feed(detected, sourceWidth: fmt.width,
+                                                     sourceHeight: fmt.height)
+                if after != before {
+                    self.refreshCropRect()
+                    // 首次识别到黑边：回溯按裁后尺寸重配一次；之后自动变化
+                    // 不再动回溯（防清缓冲），录制同理在开始时锁定。
+                    if !self.cropFirstAdopted, after != nil {
+                        self.cropFirstAdopted = true
+                        self.replayCropRect = nil
+                        self.applyReplayConfig()
+                    }
+                }
+            }
+        }
+    }
+
+    /// 录制/回溯喂帧前按锁定矩形像素裁剪（无矩形原样）。
+    private func croppedForRecord(_ packet: FramePacket, rect: CropRect?) -> FramePacket {
+        guard let rect else { return packet }
+        return PixelBufferCrop.crop(packet, rect: rect, pool: cropPool)
+    }
+
     /// 回溯缓冲配置：同格式只改窗口不清缓冲（看门狗重启/重规划不丢刚才的画面），
     /// 格式变了重建。录制源决定喂采集帧还是显示帧，像素格式与普通录制同规则。
     func applyReplayConfig() {
@@ -330,8 +453,12 @@ final class PipelineCoordinator {
             return
         }
         let pf: PixelFormat = (recordSource == .display && modeLabel.contains("MetalFlow")) ? .bgra8 : fmt.pixelFormat
+        // 回溯裁剪矩形在配置时锁定（自动黑边后续变化不改尺寸、不清缓冲）
+        if replayCropRect == nil { replayCropRect = displayCropRect }
+        let rw = replayCropRect?.width ?? fmt.width
+        let rh = replayCropRect?.height ?? fmt.height
         replayBuffer.configure(ReplayBuffer.Config(
-            width: fmt.width, height: fmt.height, fps: fmt.nominalFPS,
+            width: rw, height: rh, fps: fmt.nominalFPS,
             bitrateMbps: min(recordingBitrateMbps, 30),
             windowSeconds: Double(replaySeconds), pixelFormat: pf))
     }
@@ -426,8 +553,12 @@ final class PipelineCoordinator {
             let key = "\(f.id)-\(f.pts.value)-\(f.flags.rawValue)"
             if key != lastRecordedKey {
                 lastRecordedKey = key
-                recorder?.append(f)
-                replayBuffer.append(f)
+                if recorder != nil {
+                    recorder?.append(croppedForRecord(f, rect: recordingCropRect))
+                }
+                if replayBuffer.isActive {
+                    replayBuffer.append(croppedForRecord(f, rect: replayCropRect))
+                }
             }
         }
         return f
@@ -602,6 +733,7 @@ final class PipelineCoordinator {
                           gpuMs, ProcessMetrics.cpuPercent(), ProcessMetrics.footprintMB(),
                           presentP50)
         var text = recorder == nil ? base : base + "\n" + recordingLine()
+        if cropMode != .off { text += "\n裁剪 " + cropLabel }
         if replayEnabled { text += "\n  " + replayStatusText() }
         if let notice = noticeLabel { text += "\n" + notice }
         return text
@@ -620,10 +752,15 @@ final class PipelineCoordinator {
             return false
         }
         let rec = Recorder()
+        // 裁剪矩形在录制开始时锁定：编码尺寸固定，录制中改裁剪/自动识别变化
+        // 只影响显示，不改正在录的文件（下一段录制才用新矩形）。
+        recordingCropRect = displayCropRect
         do {
             let pf: PixelFormat = (recordSource == .display && modeLabel.contains("MetalFlow")) ? .bgra8 : .nv12
             try rec.start(Recorder.Config(codec: recordingCodec, bitrateMbps: recordingBitrateMbps,
-                                          width: fmt.width, height: fmt.height, fps: fmt.nominalFPS, url: url,
+                                          width: recordingCropRect?.width ?? fmt.width,
+                                          height: recordingCropRect?.height ?? fmt.height,
+                                          fps: fmt.nominalFPS, url: url,
                                           pixelFormat: pf, segmentSeconds: recordingSegmentSeconds))
         } catch {
             NSLog("FlowLight: 录制启动失败 \(error)")
@@ -633,7 +770,8 @@ final class PipelineCoordinator {
         recorder = rec
         lastRecordedKey = ""
         recordingStart = MonotonicClock.now()
-        NSLog("FlowLight: 开始录制 \(url.path)")
+        NSLog("FlowLight: 开始录制 \(url.path) %dx%d",
+              recordingCropRect?.width ?? fmt.width, recordingCropRect?.height ?? fmt.height)
         return true
     }
 

@@ -12,6 +12,7 @@ struct SettingsView: View {
         TabView(selection: $tab) {
             Tab("插帧", systemImage: "film.stack", value: "interp") { interpTab }
             Tab("超分", systemImage: "wand.and.stars", value: "upscale") { upscaleTab }
+            Tab("画面", systemImage: "crop", value: "framing") { framingTab }
             Tab("滤镜", systemImage: "camera.filters", value: "filters") { filtersTab }
             Tab("HDR", systemImage: "sun.max", value: "hdr") { hdrTab }
             Tab("录制", systemImage: "record.circle", value: "record") { recordTab }
@@ -59,6 +60,34 @@ struct SettingsView: View {
                 Text("预览像素大于源时真放大，等比呈现不拉伸；不需要放大时直写不绕路。")
                     .font(.caption).foregroundStyle(.secondary)
                 LabeledContent("呈现链路", value: model.hdrChain)
+            }
+        }
+    }
+
+
+    private var framingTab: some View {
+        grouped {
+            Section("裁剪") {
+                Picker("模式", selection: $model.cropMode) {
+                    Text("原始（不裁剪）").tag("off")
+                    Text("自动黑边").tag("auto")
+                    Text("16:9").tag("ratio16x9")
+                    Text("4:3").tag("ratio4x3")
+                    Text("全幅填满").tag("fill")
+                }
+                LabeledContent("当前裁剪", value: model.cropLabel)
+                Text("自动黑边识别上下/左右黑带并裁掉，字幕若在黑边里会保留字幕行；16:9、4:3 居中裁到该比例；全幅裁到预览区比例填满不留边。裁剪作用于显示、录制、回溯和截图，插帧仍跑全幅画面不受影响；录制开始后矩形锁定，改裁剪从下一段录制生效。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Section("光标") {
+                Toggle("隐藏光标", isOn: $model.hideCursor)
+                    .toggleStyle(.switch).controlSize(.mini)
+                Text("屏幕/窗口源采集时不带鼠标光标，改动会重启当前源一瞬。采集卡画面里的光标是信号源自带的，这个开关关不掉。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Section {
+                Text("裁剪和光标随配置文件按源保存（电影源自动黑边、游戏源原始，各记各的）。")
+                    .font(.caption).foregroundStyle(.secondary)
             }
         }
     }
@@ -192,7 +221,7 @@ struct SettingsView: View {
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(item.profile.name.isEmpty ? item.key : item.profile.name)
-                            Text("插帧 \(modeName(item.profile.interpolationMode)) · 超分\(item.profile.metalFX ? "开" : "关") · \(item.profile.codec.uppercased())")
+                            Text("插帧 \(modeName(item.profile.interpolationMode)) · 超分\(item.profile.metalFX ? "开" : "关") · 裁剪\(cropName(item.profile.cropMode)) · \(item.profile.codec.uppercased())")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer()
@@ -262,6 +291,11 @@ struct SettingsView: View {
         model.hdrWhiteNits = white
         model.hdrPeakNits = peak
         model.hdrExposure = exposure
+    }
+
+    private func cropName(_ raw: String) -> String {
+        ["off": "原始", "auto": "自动黑边", "ratio16x9": "16:9",
+         "ratio4x3": "4:3", "fill": "全幅"][raw] ?? raw
     }
 
     private func modeName(_ raw: String) -> String {

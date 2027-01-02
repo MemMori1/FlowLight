@@ -186,10 +186,13 @@ public struct SourceProfile: Codable, Sendable, Equatable {
     public var recordSource: String = "capture"
     public var audioOffsetMs: Int = 0
     public var filters = FilterSettings()
+    /// 裁剪模式（CropMode.rawValue）与隐藏光标，随源保存套用
+    public var cropMode: String = "off"
+    public var hideCursor: Bool = true
     public init() {}
     private enum CodingKeys: String, CodingKey {
         case name, interpolationMode, metalFX, toneMapHDR, hdrWhiteNits, hdrPeakNits,
-             hdrExposure, codec, recordSource, audioOffsetMs, filters
+             hdrExposure, codec, recordSource, audioOffsetMs, filters, cropMode, hideCursor
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -204,6 +207,8 @@ public struct SourceProfile: Codable, Sendable, Equatable {
         recordSource = try c.decodeIfPresent(String.self, forKey: .recordSource) ?? "capture"
         audioOffsetMs = try c.decodeIfPresent(Int.self, forKey: .audioOffsetMs) ?? 0
         filters = try c.decodeIfPresent(FilterSettings.self, forKey: .filters) ?? FilterSettings()
+        cropMode = try c.decodeIfPresent(String.self, forKey: .cropMode) ?? "off"
+        hideCursor = try c.decodeIfPresent(Bool.self, forKey: .hideCursor) ?? true
     }
     /// 配置文件键：窗口源按应用名（同应用不同窗口共用一套），其余按源 id。
     public static func key(sourceID: String, appName: String?) -> String {
@@ -238,13 +243,17 @@ public struct AppSettings: Codable, Sendable, Equatable {
     /// 按源/应用配置文件（profileKey → SourceProfile），选源自动套用
     public var sourceProfiles: [String: SourceProfile] = [:]
     public var profileAutoApply: Bool = true
+    /// 裁剪（原始/自动黑边/16:9/4:3/全幅）与采集隐藏光标（屏幕/窗口源）
+    public var cropMode: CropMode = .off
+    public var hideCursor: Bool = true
 
     public init() {}
 
     // 逐字段 decodeIfPresent：新字段缺失（旧 settings.json）用默认，不丢整份设置
     private enum CodingKeys: String, CodingKey {
         case schemaVersion, showHUD, preferHDR, hdr, interpolation, upscale, filters, audio,
-             recording, display, shortcuts, advanced, deviceProfiles, sourceProfiles, profileAutoApply
+             recording, display, shortcuts, advanced, deviceProfiles, sourceProfiles, profileAutoApply,
+             cropMode, hideCursor
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -263,6 +272,11 @@ public struct AppSettings: Codable, Sendable, Equatable {
         deviceProfiles = try c.decodeIfPresent([String: String].self, forKey: .deviceProfiles) ?? [:]
         sourceProfiles = try c.decodeIfPresent([String: SourceProfile].self, forKey: .sourceProfiles) ?? [:]
         profileAutoApply = try c.decodeIfPresent(Bool.self, forKey: .profileAutoApply) ?? true
+        // 旧 settings.json 无裁剪/光标字段：默认不裁剪、隐藏光标（与旧版硬编码一致）；
+        // 未知 cropMode（新版写、旧版读）回退 off，不丢整份设置
+        cropMode = (try c.decodeIfPresent(String.self, forKey: .cropMode))
+            .flatMap(CropMode.init(rawValue:)) ?? .off
+        hideCursor = try c.decodeIfPresent(Bool.self, forKey: .hideCursor) ?? true
     }
 
     public static let `default` = AppSettings()

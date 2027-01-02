@@ -52,6 +52,12 @@ final class MetalPreviewView: NSView, CAMetalDisplayLinkDelegate {
     var filterAnime: Float = 0
     var filterDenoise: Float = 0
     var filterActive: Bool { filterSharpen > 0.001 || filterAnime > 0.001 || filterDenoise > 0.001 }
+    /// 裁剪矩形（源像素坐标，nil = 不裁）。转换 pass 把裁剪区写进裁剪尺寸的
+    /// 中间纹理，下游 MetalFX/滤镜/等比呈现看到的都是裁后画面；
+    /// 插帧在裁剪之前跑全幅，字幕锁定不受影响。
+    var cropRect: CropRect? {
+        didSet { if cropRect != oldValue { lastKey = nil } }
+    }
 
     /// 参数/开关变化后强制下一 tick 重绘同一帧（否则 FrameKey 去重会挡住）
     func invalidate() { lastKey = nil }
@@ -240,11 +246,17 @@ final class MetalPreviewView: NSView, CAMetalDisplayLinkDelegate {
     private func draw(_ frame: FramePacket, into target: MTLTexture, cb: MTLCommandBuffer) {
         guard let cache = textureCache else { return }
         var src: MTLTexture?
+        let sw = frame.format.width, sh = frame.format.height
+        let rect = cropRect.map { CropGeometry.clampedEven($0, sourceWidth: sw, sourceHeight: sh) }
+            ?? CropRect.full(width: sw, height: sh)
+        let cropping = !rect.isFull(sourceWidth: sw, sourceHeight: sh)
+        var cropUV = cropping ? rect.uvRect(sourceWidth: sw, sourceHeight: sh)
+                              : SIMD4<Float>(0, 0, 1, 1)
 
         switch frame.format.pixelFormat {
         case .nv12:
             guard let pipeline,
-                  let inter = intermediateTexture(width: frame.format.width, height: frame.format.height) else { return }
+                  let inter = intermediateTexture(width: rect.width, height: rect.height) else { return }
             let rpd = MTLRenderPassDescriptor()
             rpd.colorAttachments[0].texture = inter
             rpd.colorAttachments[0].loadAction = .dontCare
@@ -261,6 +273,7 @@ final class MetalPreviewView: NSView, CAMetalDisplayLinkDelegate {
             enc.setRenderPipelineState(pipeline)
             enc.setFragmentTexture(yTex, index: 0)
             enc.setFragmentTexture(uvTex, index: 1)
+            enc.setFragmentBytes(&cropUV, length: MemoryLayout<SIMD4<Float>>.size, index: 0)
             enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
             enc.endEncoding()
             src = inter
@@ -280,9 +293,11 @@ final class MetalPreviewView: NSView, CAMetalDisplayLinkDelegate {
             if !toneMapHDR, target.pixelFormat == .rgba16Float, let pipelineP010Linear {
                 // 不需要放大（等比呈现尺寸 ≤ 源，或关 MetalFX）：线性转换直写 drawable，
                 // 省一次全幅 rgba16Float 中间纹理写+读（与插帧争 GPU，HDR p50 主因之一）
-                let fit = aspectFitSize(srcW: w, srcH: h, dstW: target.width, dstH: target.height)
-                let needUpscale = (useMetalFX && fit.width > w && fit.height > h) || filterActive
-                let inter = needUpscale ? intermediateHDRTexture(width: w, height: h) : nil
+                let fit = aspectFitSize(srcW: rect.width, srcH: rect.height, dstW: target.width, dstH: target.height)
+                // 裁剪时不直写 drawable（要先落裁剪尺寸中间纹理）；其余同旧逻辑
+                let needUpscale = cropping
+                    || (useMetalFX && fit.width > rect.width && fit.height > rect.height) || filterActive
+                let inter = needUpscale ? intermediateHDRTexture(width: rect.width, height: rect.height) : nil
                 if needUpscale && inter == nil { /* 落回下方 bgra8 路径 */ }
                 else {
                 let rpd = MTLRenderPassDescriptor()
@@ -292,7 +307,7 @@ final class MetalPreviewView: NSView, CAMetalDisplayLinkDelegate {
                 rpd.colorAttachments[0].storeAction = .store
                 rpd.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1)
                 guard let enc = cb.makeRenderCommandEncoder(descriptor: rpd) else { return }
-                if inter == nil { enc.setViewport(aspectFitViewport(srcW: w, srcH: h, dst: target)) }
+                if inter == nil { enc.setViewport(aspectFitViewport(srcW: rect.width, srcH: rect.height, dst: target)) }
                 enc.setRenderPipelineState(pipelineP010Linear)
                 enc.setFragmentTexture(yTex, index: 0)
                 enc.setFragmentTexture(uvTex, index: 1)
@@ -300,6 +315,7 @@ final class MetalPreviewView: NSView, CAMetalDisplayLinkDelegate {
                 enc.setFragmentBytes(&wn, length: 4, index: 0)
                 enc.setFragmentBytes(&ex, length: 4, index: 1)
                 enc.setFragmentBytes(&pk, length: 4, index: 2)
+                enc.setFragmentBytes(&cropUV, length: MemoryLayout<SIMD4<Float>>.size, index: 3)
                 enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
                 enc.endEncoding()
                 if let inter {
@@ -307,7 +323,7 @@ final class MetalPreviewView: NSView, CAMetalDisplayLinkDelegate {
                     hdrChainLabel = "HDR 线性 · rgba16Float"
                 } else {
                     hdrChainLabel = "HDR 线性 · rgba16Float · 直写"
-                    logDrawSize(inW: w, inH: h, target: target, fit: fit)
+                    logDrawSize(inW: rect.width, inH: rect.height, target: target, fit: fit)
                     return
                 }
                 break
@@ -315,7 +331,7 @@ final class MetalPreviewView: NSView, CAMetalDisplayLinkDelegate {
             }
             // SDR / 色调映射 / HDR 降级：bgra8 中间纹理 → 公共路径（MetalFX perceptual）
             let useToneMap = toneMapHDR && pipelineP010ToneMap != nil
-            guard let inter = intermediateTexture(width: w, height: h) else { return }
+            guard let inter = intermediateTexture(width: rect.width, height: rect.height) else { return }
             let rpd = MTLRenderPassDescriptor()
             rpd.colorAttachments[0].texture = inter
             rpd.colorAttachments[0].loadAction = .dontCare
@@ -331,6 +347,7 @@ final class MetalPreviewView: NSView, CAMetalDisplayLinkDelegate {
                 enc.setFragmentBytes(&ex, length: 4, index: 1)
                 enc.setFragmentBytes(&pk, length: 4, index: 2)
             }
+            enc.setFragmentBytes(&cropUV, length: MemoryLayout<SIMD4<Float>>.size, index: 3)
             enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
             enc.endEncoding()
             src = inter
@@ -341,7 +358,24 @@ final class MetalPreviewView: NSView, CAMetalDisplayLinkDelegate {
             CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, frame.buffer, nil,
                                                       .bgra8Unorm, frame.format.width, frame.format.height, 0, &ref)
             guard let ref, let tex = CVMetalTextureGetTexture(ref) else { return }
-            src = tex
+            if cropping {
+                // 插帧输出 BGRA 是全幅：裁剪拷贝到裁剪尺寸中间纹理再走公共路径
+                guard let pipelineBGRA,
+                      let inter = intermediateTexture(width: rect.width, height: rect.height) else { return }
+                let rpd = MTLRenderPassDescriptor()
+                rpd.colorAttachments[0].texture = inter
+                rpd.colorAttachments[0].loadAction = .dontCare
+                rpd.colorAttachments[0].storeAction = .store
+                guard let enc = cb.makeRenderCommandEncoder(descriptor: rpd) else { return }
+                enc.setRenderPipelineState(pipelineBGRA)
+                enc.setFragmentTexture(tex, index: 0)
+                enc.setFragmentBytes(&cropUV, length: MemoryLayout<SIMD4<Float>>.size, index: 0)
+                enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+                enc.endEncoding()
+                src = inter
+            } else {
+                src = tex
+            }
 
         default:
             return
@@ -380,12 +414,13 @@ final class MetalPreviewView: NSView, CAMetalDisplayLinkDelegate {
     }
 
     private func logDrawSize(inW: Int, inH: Int, target: MTLTexture, fit: (width: Int, height: Int)) {
-        let key = "\(inW)x\(inH)->\(target.width)x\(target.height) fit \(fit.width)x\(fit.height) \(target.pixelFormat.rawValue)"
+        let key = "\(inW)x\(inH)->\(target.width)x\(target.height) fit \(fit.width)x\(fit.height) \(target.pixelFormat.rawValue) crop=\(cropRect.map { "\($0.x),\($0.y) \($0.width)x\($0.height)" } ?? "off")"
         guard key != lastLoggedSize else { return }
         lastLoggedSize = key
-        NSLog("FlowLight: draw in=%dx%d target=%dx%d fit=%dx%d upscaler=%@ useMetalFX=%@ chain=%@",
+        NSLog("FlowLight: draw in=%dx%d target=%dx%d fit=%dx%d upscaler=%@ useMetalFX=%@ chain=%@ crop=%@",
               inW, inH, target.width, target.height, fit.width, fit.height,
-              upscaler == nil ? "nil" : "ok", useMetalFX ? "on" : "off", hdrChainLabel)
+              upscaler == nil ? "nil" : "ok", useMetalFX ? "on" : "off", hdrChainLabel,
+              cropRect.map { "\($0.x),\($0.y) \($0.width)x\($0.height)" } ?? "off")
     }
 
     /// 源等比放进目标的最大尺寸（偶数对齐，MetalFX/纹理友好）
@@ -431,6 +466,9 @@ final class MetalPreviewView: NSView, CAMetalDisplayLinkDelegate {
         if useFilter {
             var params = SIMD4<Float>(filterSharpen, filterAnime, filterDenoise, 0)
             enc.setFragmentBytes(&params, length: MemoryLayout<SIMD4<Float>>.size, index: 0)
+        } else {
+            var identity = SIMD4<Float>(0, 0, 1, 1)   // src 已是裁后纹理
+            enc.setFragmentBytes(&identity, length: MemoryLayout<SIMD4<Float>>.size, index: 0)
         }
         enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         enc.endEncoding()

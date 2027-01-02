@@ -14,6 +14,8 @@ public final class ScreenCaptureSource: NSObject, CaptureSource, SCStreamOutput,
     public var onEvent: ((CaptureEvent) -> Void)?
 
     private let display: SCDisplay
+    /// 采集是否带鼠标光标（showsCursor 取反）。改动需重建流才生效。
+    public let hideCursor: Bool
     private let pixelWidth: Int
     private let pixelHeight: Int
     private var stream: SCStream?
@@ -21,8 +23,9 @@ public final class ScreenCaptureSource: NSObject, CaptureSource, SCStreamOutput,
     private var nextID: UInt64 = 1
     private let queue = DispatchQueue(label: "flowlight.capture.screen", qos: .userInteractive)
 
-    public init(display: SCDisplay) {
+    public init(display: SCDisplay, hideCursor: Bool = true) {
         self.display = display
+        self.hideCursor = hideCursor
         self.id = "screen-\(display.displayID)"
         self.pixelWidth = Int(CGDisplayPixelsWide(display.displayID))
         self.pixelHeight = Int(CGDisplayPixelsHigh(display.displayID))
@@ -64,7 +67,8 @@ public final class ScreenCaptureSource: NSObject, CaptureSource, SCStreamOutput,
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: Int32(format.nominalFPS))
         cfg.queueDepth = 4
         cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-        cfg.showsCursor = false
+        cfg.showsCursor = !hideCursor
+        ScreenPermissionDiagnostics.log("screenCapture showsCursor=\(!hideCursor) \(displayName)")
         cfg.scalesToFit = false
         cfg.colorSpaceName = CGColorSpace.sRGB
         currentFormat = format

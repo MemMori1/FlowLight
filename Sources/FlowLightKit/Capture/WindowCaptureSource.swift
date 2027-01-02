@@ -84,6 +84,8 @@ public final class WindowCaptureSource: NSObject, CaptureSource, SCStreamOutput,
     public var onEvent: ((CaptureEvent) -> Void)?
 
     private let window: SCWindow
+    /// 采集是否带鼠标光标（showsCursor 取反）。改动需重建流才生效。
+    public let hideCursor: Bool
     private var stream: SCStream?
     private var currentFormat: VideoFormat?
     private var nextID: UInt64 = 1
@@ -95,8 +97,9 @@ public final class WindowCaptureSource: NSObject, CaptureSource, SCStreamOutput,
     private var lastStatusLogAt = Date()
     private let queue = DispatchQueue(label: "flowlight.capture.window", qos: .userInteractive)
 
-    public init(window: SCWindow) {
+    public init(window: SCWindow, hideCursor: Bool = true) {
         self.window = window
+        self.hideCursor = hideCursor
         self.id = "window-\(window.windowID)"
         let app = window.owningApplication?.applicationName ?? "未知应用"
         let title = (window.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -193,7 +196,8 @@ public final class WindowCaptureSource: NSObject, CaptureSource, SCStreamOutput,
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: 60)
         cfg.queueDepth = 4
         cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-        cfg.showsCursor = false
+        cfg.showsCursor = !hideCursor
+        ScreenPermissionDiagnostics.log("windowCapture showsCursor=\(!hideCursor) \(displayName)")
         cfg.scalesToFit = true   // 窗口中途缩放时等比适配固定输出尺寸，不裁切、不改格式
         cfg.colorSpaceName = CGColorSpace.sRGB
         let filter = SCContentFilter(desktopIndependentWindow: window)

@@ -13,12 +13,19 @@ vertex VOut vmain(uint vid [[vertex_id]]) {
     return o;
 }
 
+// 裁剪：cropUV = (origin, size) 归一化，in.uv 映射进裁剪区；(0,0,1,1) = 不裁。
+static inline float2 flCropUV(float2 uv, float4 cropUV) {
+    return cropUV.xy + uv * cropUV.zw;
+}
+
 fragment float4 fmain(VOut in [[stage_in]],
                       texture2d<float> yTex [[texture(0)]],
-                      texture2d<float> uvTex [[texture(1)]]) {
-    constexpr sampler s(filter::linear);
-    float yv = yTex.sample(s, in.uv).r * 255.0;
-    float2 c = uvTex.sample(s, in.uv).rg * 255.0 - 128.0;
+                      texture2d<float> uvTex [[texture(1)]],
+                      constant float4 &cropUV [[buffer(0)]]) {
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    float2 uv = flCropUV(in.uv, cropUV);
+    float yv = yTex.sample(s, uv).r * 255.0;
+    float2 c = uvTex.sample(s, uv).rg * 255.0 - 128.0;
     float yy = (yv - 16.0) / 219.0;
     float cb = c.x / 224.0;
     float cr = c.y / 224.0;
@@ -31,10 +38,12 @@ fragment float4 fmain(VOut in [[stage_in]],
 // FR-09：P010（10-bit）→ BT.2020 有限范围 → RGB
 fragment float4 fmain_p010(VOut in [[stage_in]],
                            texture2d<float> yTex [[texture(0)]],
-                           texture2d<float> uvTex [[texture(1)]]) {
-    constexpr sampler s(filter::linear);
-    float y10 = yTex.sample(s, in.uv).r * 1023.0;
-    float2 c10 = uvTex.sample(s, in.uv).rg * 1023.0;
+                           texture2d<float> uvTex [[texture(1)]],
+                           constant float4 &cropUV [[buffer(3)]]) {
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    float2 uv = flCropUV(in.uv, cropUV);
+    float y10 = yTex.sample(s, uv).r * 1023.0;
+    float2 c10 = uvTex.sample(s, uv).rg * 1023.0;
     float yy = clamp((y10 - 64.0) / 876.0, 0.0, 1.0);
     float cb = (c10.x - 512.0) / 896.0;
     float cr = (c10.y - 512.0) / 896.0;
@@ -67,10 +76,12 @@ fragment float4 fmain_p010_tonemap(VOut in [[stage_in]],
                                    texture2d<float> uvTex [[texture(1)]],
                                    constant float &whiteNits [[buffer(0)]],
                                    constant float &exposure [[buffer(1)]],
-                                   constant float &peakNits [[buffer(2)]]) {
-    constexpr sampler s(filter::linear);
-    float y10 = yTex.sample(s, in.uv).r * 1023.0;
-    float2 c10 = uvTex.sample(s, in.uv).rg * 1023.0;
+                                   constant float &peakNits [[buffer(2)]],
+                                   constant float4 &cropUV [[buffer(3)]]) {
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    float2 uv = flCropUV(in.uv, cropUV);
+    float y10 = yTex.sample(s, uv).r * 1023.0;
+    float2 c10 = uvTex.sample(s, uv).rg * 1023.0;
     float yy = clamp((y10 - 64.0) / 876.0, 0.0, 1.0);
     float cb = (c10.x - 512.0) / 896.0;
     float cr = (c10.y - 512.0) / 896.0;
@@ -87,9 +98,10 @@ fragment float4 fmain_p010_tonemap(VOut in [[stage_in]],
 }
 
 fragment float4 fmain_bgra(VOut in [[stage_in]],
-                           texture2d<float> tex [[texture(0)]]) {
-    constexpr sampler s(filter::linear);
-    float4 c = tex.sample(s, in.uv);
+                           texture2d<float> tex [[texture(0)]],
+                           constant float4 &cropUV [[buffer(0)]]) {
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    float4 c = tex.sample(s, flCropUV(in.uv, cropUV));
     return float4(c.rgb, 1.0);
 }
 
@@ -101,10 +113,12 @@ fragment float4 fmain_p010_linear(VOut in [[stage_in]],
                                   texture2d<float> uvTex [[texture(1)]],
                                   constant float &whiteNits [[buffer(0)]],
                                   constant float &exposure [[buffer(1)]],
-                                  constant float &peakNits [[buffer(2)]]) {
-    constexpr sampler s(filter::linear);
-    float y10 = yTex.sample(s, in.uv).r * 1023.0;
-    float2 c10 = uvTex.sample(s, in.uv).rg * 1023.0;
+                                  constant float &peakNits [[buffer(2)]],
+                                  constant float4 &cropUV [[buffer(3)]]) {
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    float2 uv = flCropUV(in.uv, cropUV);
+    float y10 = yTex.sample(s, uv).r * 1023.0;
+    float2 c10 = uvTex.sample(s, uv).rg * 1023.0;
     float yy = clamp((y10 - 64.0) / 876.0, 0.0, 1.0);
     float cb = (c10.x - 512.0) / 896.0;
     float cr = (c10.y - 512.0) / 896.0;
