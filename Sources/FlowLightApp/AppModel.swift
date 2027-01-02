@@ -75,6 +75,14 @@ final class AppModel: ObservableObject {
     @Published var interpolationMode: String = "auto" {
         didSet { if !suppress { onInterp?(interpolationMode) } }
     }
+    /// 出帧方式：multiplier 按倍率 / targetFPS 按特定帧率（整除档）
+    @Published var outputMode: String = "multiplier" {
+        didSet { if !suppress { onOutputMode?(outputMode) } }
+    }
+    /// 特定帧率目标 fps（吸附显示器整除档）
+    @Published var targetFPS: Double = 80 {
+        didSet { if !suppress { onTargetFPS?(targetFPS) } }
+    }
     /// 插帧引擎：auto/opticalFlow 光流，rife 神经
     @Published var interpEngine: String = "auto" {
         didSet { if !suppress { onInterpEngine?(interpEngine) } }
@@ -107,6 +115,8 @@ final class AppModel: ObservableObject {
 
     var onSelect: ((String) -> Void)?
     var onInterp: ((String) -> Void)?
+    var onOutputMode: ((String) -> Void)?
+    var onTargetFPS: ((Double) -> Void)?
     var onInterpEngine: ((String) -> Void)?
     var onMetalFX: ((Bool) -> Void)?
     var onRecordSource: ((String) -> Void)?

@@ -114,9 +114,27 @@ struct RootView: View {
             get: { model.interpEngine == "rife" ? "rife" : "opticalFlow" },
             set: { value in
                 model.interpEngine = value
-                if value == "rife", model.interpolationMode != "x2" {
+                if value == "rife", model.outputMode == "multiplier",
+                   model.interpolationMode != "x2" {
                     model.interpolationMode = "x2"
                 }
+            }
+        )
+    }
+
+    /// 特定帧率档位：当前刷新率整除档（160Hz → 160/80/53/40/32/27）。
+    private var targetTiers: [Double] {
+        FrameRatePlanner.targetTiers(displayHz: model.stats.displayHz)
+    }
+    private var targetSelection: Binding<String> {
+        Binding(
+            get: {
+                let snapped = FrameRatePlanner.snappedTarget(
+                    model.targetFPS, displayHz: model.stats.displayHz)
+                return String(format: "%.2f", snapped)
+            },
+            set: { value in
+                if let fps = Double(value) { model.targetFPS = fps }
             }
         )
     }
@@ -133,12 +151,29 @@ struct RootView: View {
                 sourceButton
                 groupDivider
                 SegmentedControl(
-                    options: [("auto", "自动"), ("adaptive", "自适应"), ("off", "直通"),
-                              ("x2", "2×"), ("x3", "3×"), ("x4", "4×")],
-                    selection: $model.interpolationMode
+                    options: [("multiplier", "倍率"), ("targetFPS", "帧率")],
+                    selection: $model.outputMode
                 )
-                .help("插帧模式")
-                .accessibilityLabel("插帧模式")
+                .help("出帧方式：按倍率 / 按特定帧率（显示器整除档）")
+                .accessibilityLabel("出帧方式")
+                if model.outputMode == "targetFPS" {
+                    SegmentedControl(
+                        options: targetTiers.map {
+                            (String(format: "%.2f", $0), "\(Int($0.rounded()))")
+                        },
+                        selection: targetSelection
+                    )
+                    .help("目标帧率（\(Int(model.stats.displayHz.rounded()))Hz 整除档，倍率封顶 4×）")
+                    .accessibilityLabel("目标帧率")
+                } else {
+                    SegmentedControl(
+                        options: [("auto", "自动"), ("adaptive", "自适应"), ("off", "直通"),
+                                  ("x2", "2×"), ("x3", "3×"), ("x4", "4×")],
+                        selection: $model.interpolationMode
+                    )
+                    .help("插帧模式（按倍率）")
+                    .accessibilityLabel("插帧模式")
+                }
                 SegmentedControl(
                     options: [("opticalFlow", "光流"), ("rife", "RIFE")],
                     selection: engineSelection

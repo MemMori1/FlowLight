@@ -129,3 +129,29 @@ extension SettingsTests {
         XCTAssertEqual(SourceProfile.key(sourceID: "test:1080", appName: nil), "test:1080")
     }
 }
+
+extension SettingsTests {
+    func testOutputModeRoundTripAndOldDefaults() throws {
+        var s = AppSettings.default
+        s.interpolation.outputMode = .targetFPS
+        s.interpolation.targetFPS = 80
+        var prof = SourceProfile()
+        prof.outputMode = "targetFPS"; prof.targetFPS = 53.33
+        s.sourceProfiles["window-app:infuse"] = prof
+        let back = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(s))
+        XCTAssertEqual(back, s)
+        XCTAssertEqual(back.interpolation.outputMode, .targetFPS)
+        XCTAssertEqual(back.sourceProfiles["window-app:infuse"]?.targetFPS ?? 0, 53.33, accuracy: 0.01)
+        // 旧 JSON 无出帧方式字段：默认按倍率、目标 80，不丢设置
+        let old = try JSONDecoder().decode(AppSettings.self,
+            from: Data(#"{"interpolation":{"mode":"x3"}}"#.utf8))
+        XCTAssertEqual(old.interpolation.mode, .x3)
+        XCTAssertEqual(old.interpolation.outputMode, .multiplier)
+        XCTAssertEqual(old.interpolation.targetFPS, 80)
+        // 未知 outputMode 回退 multiplier
+        let bad = try JSONDecoder().decode(InterpolationSettings.self,
+            from: Data(#"{"outputMode":"weird","targetFPS":72}"#.utf8))
+        XCTAssertEqual(bad.outputMode, .multiplier)
+        XCTAssertEqual(bad.targetFPS, 72)
+    }
+}

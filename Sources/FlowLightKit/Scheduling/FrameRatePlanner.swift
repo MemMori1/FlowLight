@@ -204,6 +204,70 @@ public enum FrameRatePlanner {
         return plan
     }
 
+    /// 特定帧率可选档：刷新率整数分频（每帧恒停 k 个刷新，节拍均匀）。
+    /// 160Hz → 160/80/53.3/40/32/26.7；144Hz → 144/72/48/36/28.8/24；
+    /// 120Hz → 120/60/40/30/24；60Hz → 60/30。低于 24fps 的档不列（电影源以下无意义）。
+    public static func targetTiers(displayHz: Double) -> [Double] {
+        guard displayHz > 1 else { return [] }
+        return (1...6).map { displayHz / Double($0) }.filter { $0 >= 23.9 }
+    }
+
+    /// 把用户选的目标吸附到当前刷新率的整除档（换屏/切刷新率后 80@144 → 72）。
+    public static func snappedTarget(_ targetFPS: Double, displayHz: Double) -> Double {
+        let tiers = targetTiers(displayHz: displayHz)
+        guard let best = tiers.min(by: { abs($0 - targetFPS) < abs($1 - targetFPS) }) else {
+            return targetFPS
+        }
+        return best
+    }
+
+    /// 按特定帧率出帧：目标先吸附整除档，倍率 = 目标/源（有理倍率走 MetalFlow，
+    /// 恰整数倍时 integerMultiplier 有值可走 LLFI/RIFE）。
+    /// - 目标 ≤ 源×1.05 → 直通（不做无意义微插帧）。
+    /// - 倍率封顶 4×（与自适应/强制一致，后端预算）：24→160 实际 96fps 并在 note 说明，
+    ///   不假装出到 160。封顶后不整除刷新率，judderFree=false 如实标记。
+    /// - 看门狗降级：每级降一档整除目标（160→80→53.3…），降到 ≤源直通。
+    public static func fixedTarget(sourceFPS: Double, displayHz: Double,
+                                   targetFPS: Double, degradeLevel: Int = 0,
+                                   maxMultiplier: Double = 4) -> RatePlan {
+        guard sourceFPS > 1, displayHz > 1, targetFPS > 1 else {
+            return RatePlan(sourceFPS: sourceFPS, displayHz: displayHz, targetFPS: sourceFPS,
+                            ratio: 1, integerMultiplier: 1, judderFree: true, note: "无效输入")
+        }
+        let tiers = targetTiers(displayHz: displayHz)
+        var idx = tiers.indices.min(by: { abs(tiers[$0] - targetFPS) < abs(tiers[$1] - targetFPS) }) ?? 0
+        idx += max(0, degradeLevel)
+        guard idx < tiers.count else {
+            return RatePlan(sourceFPS: sourceFPS, displayHz: displayHz, targetFPS: sourceFPS,
+                            ratio: 1, integerMultiplier: 1, judderFree: true,
+                            note: degradeLevel > 0 ? "看门狗降级至直通" : nil)
+        }
+        var target = tiers[idx]
+        var notes: [String] = []
+        if degradeLevel > 0 { notes.append("看门狗降级至 \(fmt(target))fps") }
+        if target <= sourceFPS * 1.05 {
+            notes.append("目标 \(fmt(target))fps ≤ 源帧率，直通")
+            return RatePlan(sourceFPS: sourceFPS, displayHz: displayHz, targetFPS: sourceFPS,
+                            ratio: 1, integerMultiplier: 1, judderFree: true,
+                            note: notes.joined(separator: "；"))
+        }
+        let cap = sourceFPS * max(1, maxMultiplier)
+        if target > cap + 0.001 {
+            notes.append("目标封顶 \(fmt(cap))fps（4× 上限）")
+            target = cap
+        }
+        let ratio = target / sourceFPS
+        let rounded = ratio.rounded()
+        let isInteger = abs(ratio - rounded) < 0.005 && rounded >= 2
+        let refreshRatio = displayHz / target
+        let judderFree = abs(refreshRatio - refreshRatio.rounded()) < 0.005
+        if !isInteger { notes.append("有理倍率 \(String(format: "%.2f", ratio))×") }
+        return RatePlan(sourceFPS: sourceFPS, displayHz: displayHz, targetFPS: target,
+                        ratio: ratio, integerMultiplier: isInteger ? Int(rounded) : nil,
+                        judderFree: judderFree,
+                        note: notes.isEmpty ? nil : notes.joined(separator: "；"))
+    }
+
     /// 整数倍率的相位列表：2× [0.5] / 3× [1/3, 2/3] / 4× [0.25, 0.5, 0.75]。
     public static func phases(multiplier: Int) -> [Float] {
         guard multiplier >= 2 else { return [] }

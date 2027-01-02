@@ -191,3 +191,62 @@ final class FrameRatePlannerTests: XCTestCase {
         XCTAssertEqual(q.integerMultiplier, 2)
     }
 }
+
+extension FrameRatePlannerTests {
+    // MARK: - 按特定帧率（整除档）
+
+    func testTargetTiers160() {
+        let tiers = FrameRatePlanner.targetTiers(displayHz: 160)
+        XCTAssertEqual(tiers.count, 6)
+        XCTAssertEqual(tiers[0], 160, accuracy: 0.01)
+        XCTAssertEqual(tiers[1], 80, accuracy: 0.01)
+        XCTAssertEqual(tiers[2], 160.0 / 3, accuracy: 0.01)
+        XCTAssertEqual(tiers[3], 40, accuracy: 0.01)
+        XCTAssertEqual(FrameRatePlanner.targetTiers(displayHz: 60), [60, 30])
+        XCTAssertEqual(FrameRatePlanner.snappedTarget(80, displayHz: 144), 72, accuracy: 0.01)
+    }
+
+    func testFixedTarget24To80at160() {
+        let p = FrameRatePlanner.fixedTarget(sourceFPS: 23.976, displayHz: 160, targetFPS: 80)
+        XCTAssertEqual(p.targetFPS, 80, accuracy: 0.01)
+        XCTAssertEqual(p.ratio, 80.0 / 23.976, accuracy: 0.001)
+        XCTAssertNil(p.integerMultiplier)
+        XCTAssertTrue(p.judderFree)
+        var total = 0
+        for i in 0..<10 { total += p.phases(forPair: i).count }
+        XCTAssertGreaterThan(total, 20)
+    }
+
+    func testFixedTargetInteger2x() {
+        // 40→80 恰 2×：integerMultiplier 有值，可走 LLFI/RIFE
+        let p = FrameRatePlanner.fixedTarget(sourceFPS: 40, displayHz: 160, targetFPS: 80)
+        XCTAssertEqual(p.integerMultiplier, 2)
+        XCTAssertEqual(p.phases, [0.5])
+    }
+
+    func testFixedTargetCapsAt4x() {
+        // 24→160 是 6.67× 超预算：封顶 96fps 并说明，不假装出到 160
+        let p = FrameRatePlanner.fixedTarget(sourceFPS: 24, displayHz: 160, targetFPS: 160)
+        XCTAssertEqual(p.targetFPS, 96, accuracy: 0.01)
+        XCTAssertEqual(p.ratio, 4, accuracy: 0.001)
+        XCTAssertFalse(p.judderFree)
+        XCTAssertTrue(p.note?.contains("封顶") ?? false)
+    }
+
+    func testFixedTargetAtOrBelowSourcePassthrough() {
+        XCTAssertTrue(FrameRatePlanner.fixedTarget(
+            sourceFPS: 60, displayHz: 160, targetFPS: 53.33).isPassthrough)
+        XCTAssertTrue(FrameRatePlanner.fixedTarget(
+            sourceFPS: 30, displayHz: 160, targetFPS: 26.67).isPassthrough)
+    }
+
+    func testFixedTargetDegradeStepsDownTiers() {
+        let p1 = FrameRatePlanner.fixedTarget(sourceFPS: 24, displayHz: 160,
+                                              targetFPS: 80, degradeLevel: 1)
+        XCTAssertEqual(p1.targetFPS, 160.0 / 3, accuracy: 0.01)
+        XCTAssertTrue(p1.note?.contains("降级") ?? false)
+        // 降到 ≤源直通
+        XCTAssertTrue(FrameRatePlanner.fixedTarget(
+            sourceFPS: 30, displayHz: 160, targetFPS: 40, degradeLevel: 2).isPassthrough)
+    }
+}

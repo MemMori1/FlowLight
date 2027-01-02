@@ -29,6 +29,19 @@ struct SettingsView: View {
             .formStyle(.grouped)
     }
 
+    private var targetTiers: [Double] {
+        FrameRatePlanner.targetTiers(displayHz: model.stats.displayHz)
+    }
+    private var targetSelection: Binding<String> {
+        Binding(
+            get: {
+                String(format: "%.2f", FrameRatePlanner.snappedTarget(
+                    model.targetFPS, displayHz: model.stats.displayHz))
+            },
+            set: { value in if let fps = Double(value) { model.targetFPS = fps } }
+        )
+    }
+
     private var interpTab: some View {
         grouped {
             Section("插帧引擎") {
@@ -43,21 +56,39 @@ struct SettingsView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             .onChange(of: model.interpEngine) { _, value in
-                if value == "rife", model.interpolationMode != "x2" {
+                if value == "rife", model.outputMode == "multiplier",
+                   model.interpolationMode != "x2" {
                     model.interpolationMode = "x2"
                 }
             }
-            Section("插帧模式") {
-                Picker("模式", selection: $model.interpolationMode) {
-                    Text("自动").tag("auto")
-                    Text("自适应（填满刷新率）").tag("adaptive")
-                    Text("直通（不插帧）").tag("off")
-                    Text("强制 2×").tag("x2")
-                    Text("强制 3×").tag("x3")
-                    Text("强制 4×").tag("x4")
+            Section("出帧方式") {
+                Picker("出帧方式", selection: $model.outputMode) {
+                    Text("按倍率").tag("multiplier")
+                    Text("按特定帧率").tag("targetFPS")
                 }
-                Text("24fps 电影源会自动识别真实帧率；自适应按刷新率整数分频对齐节拍。")
-                    .font(.caption).foregroundStyle(.secondary)
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                if model.outputMode == "targetFPS" {
+                    Picker("目标帧率", selection: targetSelection) {
+                        ForEach(targetTiers, id: \.self) { fps in
+                            Text("\(Int(fps.rounded())) fps（\(Int(model.stats.displayHz.rounded()))Hz ÷ \(Int((model.stats.displayHz / fps).rounded()))）")
+                                .tag(String(format: "%.2f", fps))
+                        }
+                    }
+                    Text("只出显示器刷新率整除档，每帧停留刷新数恒定、节拍均匀；如 160Hz 选 80、24fps 电影就是 3.33×。倍率封顶 4×（24→160 实际 96fps），目标不高于源帧率时直通。RIFE 只在恰好 2× 时生效，其余回退光流。")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else {
+                    Picker("模式", selection: $model.interpolationMode) {
+                        Text("自动").tag("auto")
+                        Text("自适应（填满刷新率）").tag("adaptive")
+                        Text("直通（不插帧）").tag("off")
+                        Text("强制 2×").tag("x2")
+                        Text("强制 3×").tag("x3")
+                        Text("强制 4×").tag("x4")
+                    }
+                    Text("24fps 电影源会自动识别真实帧率；自适应按刷新率整数分频对齐节拍。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
             }
             Section("显示") {
                 Toggle("显示读数卡", isOn: $model.showHUD)
@@ -265,7 +296,7 @@ struct SettingsView: View {
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(item.profile.name.isEmpty ? item.key : item.profile.name)
-                            Text("插帧 \(modeName(item.profile.interpolationMode)) · 超分\(item.profile.metalFX ? "开" : "关") · 裁剪\(cropName(item.profile.cropMode)) · \(item.profile.codec.uppercased())")
+                            Text("\(item.profile.outputMode == "targetFPS" ? "定帧 \(Int(item.profile.targetFPS.rounded()))fps" : "插帧 \(modeName(item.profile.interpolationMode))") · 超分\(item.profile.metalFX ? "开" : "关") · 裁剪\(cropName(item.profile.cropMode)) · \(item.profile.codec.uppercased())")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer()
@@ -343,6 +374,7 @@ struct SettingsView: View {
     }
 
     private func modeName(_ raw: String) -> String {
+        // 配置文件列表里定帧模式单独标注（见 profilesTab 调用处拼 outputMode）
         ["auto": "自动", "adaptive": "自适应", "off": "直通",
          "x2": "2×", "x3": "3×", "x4": "4×"][raw] ?? raw
     }

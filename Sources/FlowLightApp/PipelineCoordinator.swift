@@ -42,6 +42,11 @@ final class PipelineCoordinator {
     // FR-05 插帧模式；FR-06 降级
     enum InterpolationMode: String { case auto, adaptive, off, x2, x3, x4 }
     var interpolationMode: InterpolationMode = .auto
+    /// 出帧方式：multiplier 按倍率（interpolationMode）/ targetFPS 按特定帧率。
+    enum OutputMode: String { case multiplier, targetFPS }
+    var outputMode: OutputMode = .multiplier
+    /// 特定帧率目标 fps，规划时吸附当前刷新率整除档（160→160/80/53/40…）。
+    var targetFPS: Double = 80
     // 降级阶梯（2027-01-02）：每升一级实际负载降一档——强制倍率降一档（4×→3×→2×→直通）、
     // 自适应降倍率/目标封顶、自动跳过 LLFI；3 级一律直通。旧版 1 级对强制/自适应 30fps 无效。
     private var degradeLevel = 0
@@ -357,7 +362,14 @@ final class PipelineCoordinator {
         // 24fps 电影源名义 30 时 x3 标称 90fps、相位全错（2027-01-02）。
         let sourceFPS = detectedSourceFPS ?? format.nominalFPS
         let plan: RatePlan
-        switch interpolationMode {
+        if outputMode == .targetFPS, interpolationMode != .off {
+            // 按特定帧率：目标吸附整除档、倍率封顶 4×、降级逐档降目标。
+            // 直通开关（interpolationMode=off / 热键）仍优先。
+            plan = degradeLevel >= 3
+                ? FrameRatePlanner.forced(sourceFPS: sourceFPS, displayHz: displayHz, multiplier: 1)
+                : FrameRatePlanner.fixedTarget(sourceFPS: sourceFPS, displayHz: displayHz,
+                                               targetFPS: targetFPS, degradeLevel: degradeLevel)
+        } else { switch interpolationMode {
         case .auto:
             var p = FrameRatePlanner.plan(sourceFPS: sourceFPS, displayHz: displayHz,
                                           capability: .integerOnly(maxMultiplier: 4))
@@ -388,21 +400,25 @@ final class PipelineCoordinator {
             let m = interpolationMode == .x2 ? 2 : (interpolationMode == .x3 ? 3 : 4)
             plan = FrameRatePlanner.forcedCapped(sourceFPS: sourceFPS, displayHz: displayHz,
                                                  multiplier: m, degradeLevel: degradeLevel)
-        }
+        } }
         currentPlanPassthrough = plan.isPassthrough
         currentPlanSourceFPS = plan.sourceFPS
         currentPlanTargetFPS = plan.targetFPS
         // 顶栏/HUD 标明实际倍率与目标帧率（自适应带前缀，降级后在下方追加标记）
         let baseLabel = plan.isPassthrough ? "直通"
             : String(format: "%.2f× → %d fps", plan.ratio, Int(plan.targetFPS.rounded()))
-        planLabel = (interpolationMode == .adaptive && !plan.isPassthrough) ? "自适应 \(baseLabel)" : baseLabel
+        if outputMode == .targetFPS, !plan.isPassthrough {
+            planLabel = "定帧 \(Int(plan.targetFPS.rounded()))fps · \(baseLabel)"
+        } else {
+            planLabel = (interpolationMode == .adaptive && !plan.isPassthrough) ? "自适应 \(baseLabel)" : baseLabel
+        }
 
         let tPrep = MonotonicClock.now()
         let (backend, headroom) = makeBackend(format: format, plan: plan)
         let prepMs = (MonotonicClock.now() - tPrep) * 1000
         if prepMs > 50 { NSLog("FlowLight: backend prepare %.0f ms（%@）", prepMs, modeLabel) }
         if modeLabel.hasPrefix("直通") { planLabel = degradeLevel > 0 ? "直通（降级）" : "直通" }
-        else if let note = plan.note, interpolationMode != .auto {
+        else if let note = plan.note, outputMode == .targetFPS || interpolationMode != .auto {
             // 封顶/降级原因写进标签（如「4.00× → 120 fps」被封顶时实际倍率已在前面，
             // 这里补一句为什么），避免用户以为选的倍率没生效又不知道原因。
             if note.contains("降级") || note.contains("封顶") || note.contains("节拍") { planLabel += "（\(note)）" }
