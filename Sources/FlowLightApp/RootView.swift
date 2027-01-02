@@ -188,8 +188,8 @@ struct RootView: View {
     private var controlBar: some View {
         // 三组：源 / 插帧（出帧方式菜单 + 主分段 + 引擎菜单）/ 状态与动作。
         // 出帧方式与引擎用标准菜单显示当前值，不再三组分段横排挤满 bar。
-        GlassEffectContainer(spacing: FL.Space.sm) {
-            HStack(spacing: FL.Space.sm) {
+        GlassEffectContainer(spacing: FL.Space.md) {
+            HStack(spacing: FL.Space.md) {
                 sourceButton
                 groupDivider
                 outputModeMenu
@@ -233,7 +233,7 @@ struct RootView: View {
                     ControlPanel(model: model)
                 }
             }
-            .padding(.horizontal, FL.Space.sm)
+            .padding(.horizontal, FL.Space.lg)
             .frame(height: FL.Metric.barHeight)
             .flGlassBar()
         }
@@ -264,7 +264,20 @@ struct RootView: View {
                 Text("RIFE 神经").tag("rife")
             }
         } label: {
-            barMenuLabel(model.interpEngine == "rife" ? "RIFE" : "光流")
+            // 引擎标签 chip：状态点 + 名称 + chevron，胶囊面与分段同圆角语言
+            HStack(spacing: 6) {
+                Circle().fill(FL.accent).frame(width: 6, height: 6)
+                Text(model.interpEngine == "rife" ? "RIFE" : "光流")
+                    .font(FL.Font.calloutMedium)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(FL.textTertiary)
+            }
+            .foregroundStyle(FL.textPrimary)
+            .padding(.horizontal, FL.Space.md)
+            .frame(height: FL.Metric.controlHeight)
+            .background(FL.surface, in: Capsule())
+            .contentShape(Capsule())
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
@@ -288,8 +301,8 @@ struct RootView: View {
 
     private var groupDivider: some View {
         Rectangle()
-            .fill(FL.hairline)
-            .frame(width: 1, height: 24)
+            .fill(Color.white.opacity(0.10))
+            .frame(width: 1, height: 28)
     }
 
     // ① 源
@@ -297,13 +310,23 @@ struct RootView: View {
         Button {
             showSourceSwitcher.toggle()
         } label: {
-            HStack(spacing: FL.Space.sm) {
+            HStack(spacing: FL.Space.md) {
                 Image(systemName: selectedSource?.kind.symbol ?? "play.rectangle.on.rectangle")
-                    .font(.system(size: 14, weight: .medium))
-                Text(selectedSource?.title ?? "选择源")
-                    .font(FL.Font.calloutMedium)
-                    .lineLimit(1)
-                    .frame(maxWidth: 112, alignment: .leading)
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(FL.textSecondary)
+                // 媒体标签：源名（主）+ 入帧/刷新率（次，低透明度），层级分明
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(selectedSource?.title ?? "选择源")
+                        .font(FL.Font.calloutMedium)
+                        .lineLimit(1)
+                    Text(selectedSource == nil
+                         ? "采集卡 / 屏幕 / 窗口"
+                         : "入 \(Int(model.stats.inFPS.rounded())) fps · \(Int(model.stats.displayHz.rounded()))Hz")
+                        .font(FL.Font.caption)
+                        .foregroundStyle(FL.textTertiary)
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: 150, alignment: .leading)
                 Image(systemName: "chevron.up.chevron.down")
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(FL.textTertiary)
@@ -335,6 +358,7 @@ struct RootView: View {
             .foregroundStyle(FL.textPrimary)
             .padding(.horizontal, FL.Space.md)
             .frame(height: FL.Metric.controlHeight)
+            .background(FL.surface, in: Capsule())
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)

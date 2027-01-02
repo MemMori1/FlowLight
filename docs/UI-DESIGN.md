@@ -146,3 +146,7 @@ MetalFlow 3× · 3.00× → 72fps（源 23.98fps 实测）
    读数卡收紧（宽 248、title3 数字）；动效改 `.smooth`，Reduce Motion 保留。
 6. 未目检：远程截不了图，bar 瘦身后观感、菜单锚点、空状态与设置侧边栏
    需用户本地确认。
+
+## v0.18 设计 prompt 版（2027-01-02 22:44，用户给英文 prompt）
+- 设置页：NavigationSplitView 两栏、强制深色、侧边栏单色 SF Symbol 分组、右侧大留白分组卡（圆角16、细描边、说明 tertiary）、mini 开关、LabeledContent 对齐、空状态 ContentUnavailableView。
+- 底部条：液态磨砂玻璃胶囊+细描边+柔和阴影，媒体标签两行（源名/入fps·Hz）、帧率 chip、引擎标签 chip（teal 状态点）、录制指示；实时源无进度/时间码，不做假控件。

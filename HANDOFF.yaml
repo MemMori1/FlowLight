@@ -5,13 +5,13 @@
 #   - 已验证什么 → verified（带命令 + 数字 + 日期）
 #   - 进行中 / 下一步 → next
 #   - 已知问题 / 踩过的坑 → known_issues / pitfalls（后来者别再踩）
-# 更新时间：2027-01-02 22:12 (+08:00)（HIG 全面优化+去滑杆刻度 v0.17.1）
+# 更新时间：2027-01-02 22:44 (+08:00)（用户设计 prompt 重做设置页+底部条 v0.18.0）
 # ============================================================================
 
 meta:
   project: FlowLight（流光）— Mac 实时采集 · 插帧 · 超分 · 录制
-  updated_at: "2027-01-02T22:20:00+08:00"
-  updated_by: 缪 / Muse（01-02 全天迭代至 v0.17.1 HIG 全面优化+去滑杆刻度）
+  updated_at: "2027-01-02T22:44:00+08:00"
+  updated_by: 缪 / Muse（01-02 全天迭代至 v0.18.0 设计 prompt 重做设置页+底部条）
   workspace: /Volumes/其它/streaming
   code_root: /Volumes/其它/streaming/FlowLight
   docs:
@@ -31,7 +31,7 @@ meta:
 howto:
   env: "export CLANG_MODULE_CACHE_PATH=/tmp/mc SWIFT_MODULECACHE_PATH=/tmp/sc"
   build: "cd FlowLight && swift build --disable-sandbox --scratch-path /tmp/fl-build"
-  test: "swift test --disable-sandbox --scratch-path /tmp/fl-build   # 167 tests（v0.17.1）"
+  test: "swift test --disable-sandbox --scratch-path /tmp/fl-build   # 167 tests（v0.18.0）"
   run_app: "/tmp/fl-build/debug/FlowLight   # 或 swift run FlowLight"
   bench: "/tmp/fl-build/debug/flowlight-bench <cmd>"
   bench_cmds:
@@ -451,8 +451,15 @@ changelog:
       - "空状态玻璃卡片(玻璃用在内容层违反HIG)→标准ContentUnavailableView+glassProminent唯一动作；控制popover内.glass按钮(玻璃叠玻璃)→.bordered large，popover去强制深色走语义色；颜色去硬编码(Color.red/.orange、primary/secondary/tertiaryLabelColor、separatorColor)；设置侧边栏系统设置式彩色图标块22pt；音量popover加标题读数行；读数卡收紧248宽；动效.smooth，Reduce Motion保留。docs/UI-DESIGN.md追加v0.17审计记录"
       - "验证：swift build过(仅既有main-actor警告)、167 tests全过；稳定签名v0.17.1 build46(SSH钥匙串锁走一次性LaunchAgent图形会话打包后移除)装/Applications单实例pid13751，权限正常，启动自动恢复Infuse定帧80。用户追加：所有滑杆刻度丑——三处Slider(音量/设置/FLSliderRow)去掉step刻度线，步进改绑定量化数值仍整。未验证：远程截不了图，bar瘦身观感/菜单锚点/空状态/设置侧边栏/滑杆无刻度待用户本地看"
 
+  - date: "2027-01-02 22:44"
+    summary: "用户设计 prompt 重做 v0.18.0：设置页 NavigationSplitView 深色影院风 + 底部条媒体标签/chip"
+    changes:
+      - "设置页 prompt（dark/NavigationSplitView/liquid glass/大留白/克制高级）：强制深色，侧边栏彩色图标块改单色 SF Symbol+低透明度圆角面、行距加大、栏宽220；右侧 Form grouped 改大留白滚动区（内容限宽640居中、边距36/32），分组卡=小标题(字距)+低透明度面圆角16+细描边，说明文字 tertiary 低透明度；开关统一 FLToggleRow mini，菜单 Picker/Stepper 改 LabeledContent 左右对齐，配置文件空状态 ContentUnavailableView；窗口 840x600。玻璃只在系统侧边栏功能层，内容卡不叠玻璃(HIG)"
+      - "底部条 prompt（dark liquid frosted glass/媒体标签/帧率chip/光流标签/录制指示/克制强调/柔和阴影）：bar高52、控件38、间距加大、玻璃 tint 加深+细描边+柔和阴影；源按钮改媒体标签两行（源名+入fps·刷新率低透明度次行）；引擎菜单改标签 chip（teal 状态点+光流/RIFE）；fps 改帧率 chip 胶囊面；录制红盘+REC 指示保留。无进度条/时间码：实时采集源没有播放进度，不做假控件"
+      - "验证：swift build过(仅既有main-actor警告)、167 tests全过；稳定签名v0.18.0 build47(SSH钥匙串锁走一次性LaunchAgent图形会话打包后移除)装/Applications单实例pid17127。备份 Sources.bak-designprompt-20270102-2226。未验证：远程截不了图，设置页/底部条观感待用户本地看(⌘, 与底部条)"
+
 next:
-  - { id: 1, prio: P1, item: "用户复验 v0.17.1 HIG优化+滑杆无刻度：底部条瘦身(出帧方式/引擎菜单+主分段)观感、空状态、控制popover、设置侧边栏彩色图标、音量popover；定帧80全屏卡顿/字幕/崩溃出问题读diagnostics.log与DiagnosticReports最新ips" }
+  - { id: 1, prio: P1, item: "用户复验 v0.18.0 设计prompt版：设置页两栏深色大留白分组卡观感、底部条媒体标签/帧率chip/引擎标签观感；定帧80全屏卡顿/字幕/崩溃出问题读diagnostics.log与DiagnosticReports最新ips" }
   - { id: 2, prio: P1, item: "无纹理纯色物体的遮挡（光流固有短板）：确认接受，或加静态物体兜底" }
   - { id: 3, prio: P1, item: "soak 8h（现在 40 分钟已验证内存持平）" }
   - { id: 4, prio: P2, item: "P5 收尾：Developer ID 签名 + notarytool 公证（需证书）、DMG、兼容矩阵（M1–M4 / macOS 26.x）、Beta" }
@@ -463,5 +470,5 @@ files_hint:
   kit: "Sources/FlowLightKit/{Core,Scheduling,Capability,Capture,Interpolation,Upscaling,Audio,Recording,Settings,Diagnostics}"
   app: "Sources/FlowLightApp/{AppDelegate,AppModel,RootView,MetalPreviewView,PipelineCoordinator,HUDView,ShaderSource,main}"
   bench: "Sources/FlowLightBench/main.swift"
-  tests: "Tests/FlowLightTests（167，v0.17.1）"
+  tests: "Tests/FlowLightTests（167，v0.18.0）"
   docs_scripts: ".build/md2docx.py（md → docx 排版脚本，用 --scratch 方式跑 python）"

@@ -18,6 +18,8 @@ enum FL {
     static let surface = Color.primary.opacity(0.06)       // popover 内次级面（非玻璃）
     static let surfaceHover = Color.primary.opacity(0.10)
     static let hairline = Color(nsColor: .separatorColor)
+    /// 克制强调色：只给帧率 chip 的状态点与引擎标签，不铺满控件。
+    static let accent = Color.teal
 
     // MARK: 间距
     enum Space {
@@ -30,7 +32,7 @@ enum FL {
 
     // MARK: 圆角（同心：内 = 外 − 内边距；bar 全胶囊）
     enum Radius {
-        static let card: CGFloat = 18
+        static let card: CGFloat = 20
         static let inner: CGFloat = 10
     }
 
@@ -53,14 +55,14 @@ enum FL {
     static let hoverAnimation = Animation.easeOut(duration: 0.12)
 
     enum Metric {
-        static let barHeight: CGFloat = 48
-        static let controlHeight: CGFloat = 36   // extraLarge 档，命中区 > HIG 最小 28
-        static let iconButton: CGFloat = 36
+        static let barHeight: CGFloat = 52
+        static let controlHeight: CGFloat = 38   // extraLarge 档，命中区 > HIG 最小 28
+        static let iconButton: CGFloat = 38
         static let recordDisc: CGFloat = 24   // 录制红盘视觉尺寸（命中区仍 36）
         static let recordGlyph: CGFloat = 8   // 红盘内白点
         static let recordStop: CGFloat = 8    // 录制中停止方块
-        static let segmentedPillHeight: CGFloat = 30  // 轨道内实色药丸（内缩，同心）
-        static let edge: CGFloat = 20            // bar 距窗口底边
+        static let segmentedPillHeight: CGFloat = 32  // 轨道内实色药丸（内缩，同心）
+        static let edge: CGFloat = 24            // bar 距窗口底边
         static let panelWidth: CGFloat = 300
         static let sourceWidth: CGFloat = 320
         static let statsWidth: CGFloat = 248
@@ -74,13 +76,16 @@ enum FL {
 extension View {
     /// 底部控制条本体：一片玻璃包住全部控件，控件本身不再加玻璃。
     func flGlassBar() -> some View {
-        self.glassEffect(.regular.tint(.black.opacity(0.16)).interactive(), in: Capsule())
+        // 液态磨砂玻璃 + 细描边 + 柔和阴影（用户底部条 prompt：restrained premium）
+        self.glassEffect(.regular.tint(.black.opacity(0.22)).interactive(), in: Capsule())
+            .overlay(Capsule().strokeBorder(Color.white.opacity(0.08), lineWidth: 1))
+            .shadow(color: .black.opacity(0.35), radius: 24, y: 8)
     }
 
     /// 读数卡 / 提示胶囊：功能层浮层玻璃（非内容卡片）。
     func flGlassCard(cornerRadius: CGFloat = FL.Radius.card) -> some View {
         self.glassEffect(
-            .regular.tint(.black.opacity(0.16)),
+            .regular.tint(.black.opacity(0.22)),
             in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         )
     }
