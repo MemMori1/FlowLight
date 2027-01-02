@@ -224,7 +224,8 @@ struct RootView: View {
 
             // 插帧分段
             SegmentedControl(
-                options: [("auto", "自动"), ("off", "直通"), ("x2", "2×"), ("x4", "4×")],
+                options: [("auto", "自动"), ("adaptive", "自适应"), ("off", "直通"),
+                          ("x2", "2×"), ("x3", "3×"), ("x4", "4×")],
                 selection: $model.interpolationMode
             )
             .help("插帧模式")
@@ -386,7 +387,7 @@ private struct SegmentedControl: View {
                     Text(label)
                         .font(FL.Font.bodyMedium)
                         .foregroundStyle(selection == value ? FL.textPrimary : FL.textSecondary)
-                        .padding(.horizontal, FL.Space.md)
+                        .padding(.horizontal, FL.Space.sm)
                         .frame(height: 30)
                         .background(selection == value ? FL.surfaceSelected : Color.clear,
                                     in: RoundedRectangle(cornerRadius: 6, style: .continuous))
@@ -587,10 +588,11 @@ private struct InspectorPanel: View {
 
                 panelSection(title: "插帧", symbol: "film.stack") {
                     SegmentedControl(
-                        options: [("auto", "自动"), ("off", "直通"), ("x2", "2×"), ("x4", "4×")],
+                        options: [("auto", "自动"), ("adaptive", "自适应"), ("off", "直通"),
+                                  ("x2", "2×"), ("x3", "3×"), ("x4", "4×")],
                         selection: $model.interpolationMode
                     )
-                    Text("自动按源帧率与显示刷新率选倍率；强制模式预算不足时自动降级不黑屏。")
+                    Text("自动选整数倍率；自适应把目标帧率填到刷新率（最高源 4×，60fps 源封顶 120fps），实际倍率与目标看顶栏；强制 2×/3×/4× 预算不足时自动降级不黑屏。")
                         .font(FL.Font.caption).foregroundStyle(FL.textTertiary)
                         .fixedSize(horizontal: false, vertical: true)
                 }

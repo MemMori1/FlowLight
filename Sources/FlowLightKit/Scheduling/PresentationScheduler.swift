@@ -27,8 +27,10 @@ public final class PresentationScheduler {
 
     private let plan: RatePlan
     private let backend: InterpolationBackend
-    private let maxQueue: Int
-    private let delay: Double
+    /// 输出队列容量（槽位数）：默认按倍率放大，见 recommendedMaxQueue。
+    public let maxQueue: Int
+    /// 输出整体延迟（秒）：音频同步与呈现延迟读数须与此一致。
+    public let delay: Double
     private let lateThreshold: Double
     private let tolerance: Double
 
@@ -46,14 +48,23 @@ public final class PresentationScheduler {
     private var perfMadSum = 0.0
     private var perfMadCount = 0
 
+    /// 队列至少容纳两对源帧的全部槽位 + 2 余量：一对在呈现、一对刚提交等后端完成。
+    /// 固定 4 在 3×/4×/有理高倍率下会在呈现追上之前 trim 掉未呈现槽（丢帧）。
+    /// 例：直通 4 / 2× 6 / 2.67× 8 / 3× 8 / 4× 10。
+    public static func recommendedMaxQueue(plan: RatePlan) -> Int {
+        max(4, Int(ceil(plan.ratio)) * 2 + 2)
+    }
+
     public init(plan: RatePlan, backend: InterpolationBackend,
-                maxQueue: Int = 4, tolerance: Double = 0.008) {
+                maxQueue: Int? = nil, tolerance: Double = 0.008) {
         self.plan = plan
         self.backend = backend
-        self.maxQueue = max(2, maxQueue)
-        self.delay = plan.isPassthrough ? 0 : PhaseMath.delay(sourceFPS: plan.sourceFPS)
+        self.maxQueue = max(2, maxQueue ?? Self.recommendedMaxQueue(plan: plan))
+        self.delay = plan.isPassthrough ? 0
+            : PhaseMath.delay(sourceFPS: plan.sourceFPS, ratio: plan.ratio)
         self.outInterval = plan.targetFPS > 0 ? 1.0 / plan.targetFPS : 1.0 / 60.0
-        self.lateThreshold = PhaseMath.lateThreshold(frameInterval: outInterval)
+        self.lateThreshold = PhaseMath.lateThreshold(frameInterval: outInterval,
+                                                      sourceFPS: plan.sourceFPS)
         self.tolerance = tolerance
     }
 
@@ -84,9 +95,11 @@ public final class PresentationScheduler {
             if analysis.isSceneCut { stats.sceneCuts += 1 }
             perfMadSum += analysis.mad; perfMadCount += 1
 
-            // 相位每对源帧都推进（有理倍率节拍不因重复/切镜漂移）
+            // 相位每对源帧都推进（有理倍率节拍不因重复/切镜漂移）。
+            // ratio<2 时有些对 k=0（无插帧槽，如 1.6×），也必须推进，
+            // 否则 pairIndex 卡在第一对、永远不插帧。
             let phases = plan.isPassthrough ? [] : plan.phases(forPair: pairIndex)
-            if !phases.isEmpty { pairIndex += 1 }
+            if !plan.isPassthrough { pairIndex += 1 }
             let prevT = MonotonicClock.seconds(fromTicks: prev.hostTime)
             let wantInterp = !analysis.isDuplicate && !analysis.isSceneCut && !phases.isEmpty
 

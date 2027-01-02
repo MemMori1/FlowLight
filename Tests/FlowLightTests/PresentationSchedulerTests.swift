@@ -188,6 +188,59 @@ final class PresentationSchedulerTests: XCTestCase {
         XCTAssertEqual(r?.id, 2)
     }
 
+    func testQueueCapacityScalesWithRatio() {
+        // 队列至少容纳两对源帧全部槽 + 余量：直通 4 / 2× 6 / 3× 8 / 4× 10 / 有理 3.2× 10（ceil=4）
+        XCTAssertEqual(PresentationScheduler.recommendedMaxQueue(
+            plan: FrameRatePlanner.forced(sourceFPS: 60, displayHz: 60, multiplier: 1)), 4)
+        XCTAssertEqual(PresentationScheduler.recommendedMaxQueue(
+            plan: FrameRatePlanner.forced(sourceFPS: 30, displayHz: 60, multiplier: 2)), 6)
+        XCTAssertEqual(PresentationScheduler.recommendedMaxQueue(
+            plan: FrameRatePlanner.forced(sourceFPS: 30, displayHz: 120, multiplier: 3)), 8)
+        XCTAssertEqual(PresentationScheduler.recommendedMaxQueue(
+            plan: FrameRatePlanner.forced(sourceFPS: 30, displayHz: 160, multiplier: 4)), 10)
+        XCTAssertEqual(PresentationScheduler.recommendedMaxQueue(
+            plan: FrameRatePlanner.adaptive(sourceFPS: 50, displayHz: 160)), 10)
+        // init 默认采用推荐容量；显式传参仍尊重
+        let backend = FakeBackend()
+        let sched = PresentationScheduler(
+            plan: FrameRatePlanner.forced(sourceFPS: 30, displayHz: 160, multiplier: 4),
+            backend: backend)
+        XCTAssertEqual(sched.maxQueue, 10)
+        let small = PresentationScheduler(plan: makePlan(30, 60), backend: backend, maxQueue: 2)
+        XCTAssertEqual(small.maxQueue, 2)
+    }
+
+    func testHighMultiplierQueueDoesNotTrimEarly() {
+        // 4×：首帧 + 两对源帧 = 1 + 4 + 4 = 9 槽，不消费也不应 trim 丢帧（旧固定容量 4 会丢）
+        let plan = FrameRatePlanner.forced(sourceFPS: 30, displayHz: 160, multiplier: 4)
+        let backend = FakeBackend()
+        let sched = PresentationScheduler(plan: plan, backend: backend)
+        for i in 0..<3 {
+            sched.submit(FakeBackend.makeFrame(id: UInt64(i + 1),
+                                               hostSeconds: Double(i) / 30.0,
+                                               luma: UInt8(20 + i * 12)))
+        }
+        XCTAssertEqual(backend.submitCount, 2)
+        XCTAssertEqual(sched.snapshot().queued, 9)
+        XCTAssertEqual(sched.snapshot().droppedLate, 0)
+    }
+
+    func testRationalRatioBelow2AdvancesPairIndex() {
+        // 1.6× 有理倍率（显式放开封顶构造）：有些对 k=0 无插帧槽，pairIndex 必须照常推进，
+        // 否则卡在第一对永远不插帧。5 对的 k 应为 0,1,0,1,1 → 提交 3 次。
+        let plan = FrameRatePlanner.adaptive(sourceFPS: 100, displayHz: 160, maxTargetFPS: 160)
+        XCTAssertEqual(plan.ratio, 1.6, accuracy: 0.001)
+        XCTAssertNil(plan.integerMultiplier)
+        let backend = FakeBackend()
+        let sched = PresentationScheduler(plan: plan, backend: backend)
+        for i in 0..<6 {
+            sched.submit(FakeBackend.makeFrame(id: UInt64(i + 1),
+                                               hostSeconds: Double(i) / 100.0,
+                                               luma: UInt8(20 + i * 12)))
+        }
+        XCTAssertEqual(backend.submitCount, 3)
+    }
+
     func testQueueTrimDropsOldest() {
         let plan = makePlan(30, 60)
         let backend = FakeBackend()

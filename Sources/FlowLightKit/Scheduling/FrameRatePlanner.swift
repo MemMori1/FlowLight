@@ -108,7 +108,45 @@ public enum FrameRatePlanner {
                         judderFree: true, note: isInteger ? nil : "有理倍率 \(String(format: "%.3f", ratio))×")
     }
 
-    /// 强制指定倍率（FR-05：手动 2×/4×）。
+    /// 自适应目标帧率：目标 = min(显示刷新率, 源 × maxMultiplier)，有理倍率经 MetalFlow 实现
+    /// （如 30fps@160Hz → 4.00×/120fps、24@160 → 4.00×/96fps、50@160 → 3.20×/160fps）。
+    /// 恰为整数倍时 integerMultiplier 有值：2×/4× 管线可走 LLFI，3× 无 LLFI 走 MetalFlow 两相位。
+    /// 预算上限：源 ≥59fps 时每对源帧预算 ≤16.9ms，MetalFlow 光流+合成 p50 已接近预算，
+    /// 故默认目标封顶 120fps（如 60@160 → 2.00×/120fps 可走 LLFI，不硬冲 2.67×/160fps）；
+    /// 看门狗降级时管线传 maxTargetFPS=120 再降一档。源 ≥ 刷新率（或封顶后 ≤ 源）→ 直通。
+    public static func adaptive(sourceFPS: Double, displayHz: Double,
+                                maxMultiplier: Double = 4,
+                                maxTargetFPS: Double? = nil) -> RatePlan {
+        guard sourceFPS > 1, displayHz > 1 else {
+            return RatePlan(sourceFPS: sourceFPS, displayHz: displayHz, targetFPS: sourceFPS,
+                            ratio: 1, integerMultiplier: 1, judderFree: true, note: "无效输入")
+        }
+        if sourceFPS >= displayHz * 0.95 {
+            return RatePlan(sourceFPS: sourceFPS, displayHz: displayHz, targetFPS: sourceFPS,
+                            ratio: 1, integerMultiplier: 1, judderFree: true, note: nil)
+        }
+        let cap = maxTargetFPS ?? (sourceFPS >= 59 ? 120 : Double.infinity)
+        let uncapped = min(displayHz, sourceFPS * max(1, maxMultiplier))
+        let target = min(uncapped, cap)
+        let ratio = target / sourceFPS
+        if ratio < 1.05 {
+            let note = cap < uncapped ? "自适应目标封顶 \(fmt(cap))fps ≤ 源帧率，直通" : nil
+            return RatePlan(sourceFPS: sourceFPS, displayHz: displayHz, targetFPS: sourceFPS,
+                            ratio: 1, integerMultiplier: 1, judderFree: true, note: note)
+        }
+        let rounded = ratio.rounded()
+        let isInteger = abs(ratio - rounded) < 0.005 && rounded >= 2
+        let refreshRatio = displayHz / target
+        let judderFree = abs(refreshRatio - refreshRatio.rounded()) < 0.005
+        var notes: [String] = []
+        if cap < uncapped - 0.001 { notes.append("目标封顶 \(fmt(cap))fps（预算保护）") }
+        if !isInteger { notes.append("有理倍率 \(String(format: "%.2f", ratio))×") }
+        return RatePlan(sourceFPS: sourceFPS, displayHz: displayHz, targetFPS: target,
+                        ratio: ratio, integerMultiplier: isInteger ? Int(rounded) : nil,
+                        judderFree: judderFree, note: notes.isEmpty ? nil : notes.joined(separator: "；"))
+    }
+
+    /// 强制指定倍率（FR-05：手动 2×/3×/4×）。
     public static func forced(sourceFPS: Double, displayHz: Double, multiplier: Int) -> RatePlan {
         let m = max(1, multiplier)
         let target = sourceFPS * Double(m)
@@ -118,7 +156,7 @@ public enum FrameRatePlanner {
                         ratio: Double(m), integerMultiplier: m, judderFree: ok, note: nil)
     }
 
-    /// 整数倍率的相位列表：[0.5] / [0.25, 0.5, 0.75]。
+    /// 整数倍率的相位列表：2× [0.5] / 3× [1/3, 2/3] / 4× [0.25, 0.5, 0.75]。
     public static func phases(multiplier: Int) -> [Float] {
         guard multiplier >= 2 else { return [] }
         return (1..<multiplier).map { Float($0) / Float(multiplier) }

@@ -30,5 +30,26 @@ final class PhaseMathTests: XCTestCase {
 
     func testLateThreshold() {
         XCTAssertEqual(PhaseMath.lateThreshold(frameInterval: 1.0 / 60.0), 1.5 / 60.0, accuracy: 1e-9)
+        // 高倍率兜底 0.75 个源帧间隔：120fps 输出 + 30fps 源 → 25ms（而非 12.5ms）
+        XCTAssertEqual(PhaseMath.lateThreshold(frameInterval: 1.0 / 120.0, sourceFPS: 30),
+                       0.75 / 30.0, accuracy: 1e-9)
+        // 2× 不受影响：60fps 输出 + 30fps 源 → 25ms
+        XCTAssertEqual(PhaseMath.lateThreshold(frameInterval: 1.0 / 60.0, sourceFPS: 30),
+                       1.5 / 60.0, accuracy: 1e-9)
+    }
+
+    func testDelayHighRatioHeadroom() {
+        // 2× 及以下保持 Δ
+        XCTAssertEqual(PhaseMath.delay(sourceFPS: 30, ratio: 2), 1.0 / 30.0, accuracy: 1e-9)
+        XCTAssertEqual(PhaseMath.delay(sourceFPS: 60, ratio: 2), 1.0 / 60.0, accuracy: 1e-9)
+        // 30fps 4×：首槽距提交 = delay − Δ + Δ/4 = 26ms
+        let d4 = PhaseMath.delay(sourceFPS: 30, ratio: 4)
+        XCTAssertEqual(d4 - 1.0 / 30.0 + 1.0 / 120.0, 0.026, accuracy: 1e-9)
+        // 30fps 3×：首槽距提交 = delay − Δ + Δ/3 = 26ms
+        let d3 = PhaseMath.delay(sourceFPS: 30, ratio: 3)
+        XCTAssertEqual(d3 - 1.0 / 30.0 + 1.0 / 90.0, 0.026, accuracy: 1e-9)
+        // 有理 3.2× @50fps：首槽（相位≈1/3.2）距提交 26ms
+        let dr = PhaseMath.delay(sourceFPS: 50, ratio: 3.2)
+        XCTAssertEqual(dr - 1.0 / 50.0 + 1.0 / 160.0, 0.026, accuracy: 1e-9)
     }
 }

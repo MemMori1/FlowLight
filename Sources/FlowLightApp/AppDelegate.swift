@@ -98,6 +98,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         preview.useMetalFX = settings.upscale.enabled
         coordinator.recordingCodec = Self.recorderCodec(settings.recording.codec)
         applySettingsToCoordinator()
+        // 冒烟覆盖：FL_INTERP=auto|adaptive|off|x2|x3|x4 启动即切插帧模式（不落盘，见 saveSettings）
+        if let raw = ProcessInfo.processInfo.environment["FL_INTERP"],
+           let m = PipelineCoordinator.InterpolationMode(rawValue: raw) {
+            coordinator.interpolationMode = m
+            model.setWithoutCallbacks { model.interpolationMode = raw }
+            NSLog("FlowLight: FL_INTERP=%@（冒烟覆盖）", raw)
+        }
         preview.frameProvider = { [weak coordinator] target in coordinator?.nextFrame(forTarget: target) }
         coordinator.start()
         buildSources()
@@ -456,7 +463,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         main.addItem(interpItem)
         let interp = NSMenu(title: "插帧")
         for (title, mode) in [("自动（推荐）", PipelineCoordinator.InterpolationMode.auto),
-                              ("关（直通）", .off), ("强制 2×", .x2), ("强制 4×", .x4)] {
+                              ("自适应（填满刷新率）", .adaptive),
+                              ("关（直通）", .off), ("强制 2×", .x2), ("强制 3×", .x3), ("强制 4×", .x4)] {
             let it = NSMenuItem(title: title, action: #selector(selectInterp(_:)), keyEquivalent: "")
             it.target = self
             it.representedObject = mode.rawValue
@@ -485,8 +493,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private static func interpMode(_ m: InterpolationSettings.Mode) -> PipelineCoordinator.InterpolationMode {
         switch m {
         case .auto: return .auto
+        case .adaptive: return .adaptive
         case .off: return .off
         case .x2: return .x2
+        case .x3: return .x3
         case .x4: return .x4
         }
     }
@@ -494,8 +504,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private static func settingsMode(_ m: PipelineCoordinator.InterpolationMode) -> InterpolationSettings.Mode {
         switch m {
         case .auto: return .auto
+        case .adaptive: return .adaptive
         case .off: return .off
         case .x2: return .x2
+        case .x3: return .x3
         case .x4: return .x4
         }
     }
@@ -520,7 +532,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         settings.upscale.enabled = model.metalFX
         settings.showHUD = model.showHUD
         settings.recording.codec = Self.settingsCodec(coordinator.recordingCodec)
-        settings.interpolation.mode = Self.settingsMode(coordinator.interpolationMode)
+        // FL_INTERP 冒烟覆盖不落盘，避免测试模式污染用户设置
+        if ProcessInfo.processInfo.environment["FL_INTERP"] == nil {
+            settings.interpolation.mode = Self.settingsMode(coordinator.interpolationMode)
+        }
         settings.recording.source = coordinator.recordSource == .display ? "display" : "capture"
         settings.audio.offsetMs = Int(coordinator.audioOffsetMs)
         settings.hdr.toneMapEnabled = model.toneMapHDR
