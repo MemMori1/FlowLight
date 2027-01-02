@@ -129,12 +129,20 @@ kernel void warp_blend(texture2d<float, access::sample> prevY [[texture(0)]],
                        constant float &sigma [[buffer(3)]],
                        constant float &maxFlow [[buffer(4)]],
                        constant float &confMin [[buffer(5)]],
+                       constant float &blendOnly [[buffer(6)]],
                        uint2 gid [[thread_position_in_grid]]) {
     constexpr sampler s(filter::linear, address::clamp_to_edge);
     constexpr sampler sn(filter::nearest, address::clamp_to_edge);
     uint W = out.get_width(), H = out.get_height();
     if (gid.x >= W || gid.y >= H) return;
     float2 uv = (float2(gid) + 0.5) / float2(W, H);
+    // 切镜/积压混合（SVP Blend adjacent）：同点线性混合，不采光流。
+    if (blendOnly > 0.5) {
+        float3 F0 = flYUVToRGB(prevY.sample(s, uv).r, prevUV.sample(s, uv).rg);
+        float3 F1 = flYUVToRGB(curY.sample(s, uv).r, curUV.sample(s, uv).rg);
+        out.write(float4(mix(F0, F1, t), 1.0), gid);
+        return;
+    }
 
     float2 f = fwd.sample(s, uv).xy * float2(scaleX, scaleY);
     float2 b = bwd.sample(s, uv).xy * float2(scaleX, scaleY);
@@ -312,6 +320,7 @@ kernel void warp_blend_p010(texture2d<float, access::sample> prevY [[texture(0)]
                             constant float &sigma [[buffer(3)]],
                             constant float &maxFlow [[buffer(4)]],
                             constant float &confMin [[buffer(5)]],
+                            constant float &blendOnly [[buffer(6)]],
                             uint2 gid [[thread_position_in_grid]]) {
     constexpr sampler s(filter::linear, address::clamp_to_edge);
     constexpr sampler sn(filter::nearest, address::clamp_to_edge);
@@ -319,6 +328,33 @@ kernel void warp_blend_p010(texture2d<float, access::sample> prevY [[texture(0)]
     uint2 p0 = gid * 2;
     if (p0.x >= W || p0.y >= H) return;
     float2 wh = float2(W, H);
+    // 切镜/积压混合（SVP Blend adjacent）：同点线性混合，不采光流；
+    // 输出写入与正常路径尾部一致（4 个 Y + 1 个 UV，BT.2020 有限范围）。
+    if (blendOnly > 0.5) {
+        float3 accB = float3(0.0);
+        for (int j = 0; j < 2; j++) {
+            for (int i = 0; i < 2; i++) {
+                uint2 p = p0 + uint2(uint(i), uint(j));
+                if (p.x >= W || p.y >= H) continue;
+                float2 uv = (float2(p) + 0.5) / wh;
+                float3 F0 = flYUV10ToRGB(prevY.sample(s, uv).r * 1023.0, prevUV.sample(s, uv).rg * 1023.0);
+                float3 F1 = flYUV10ToRGB(curY.sample(s, uv).r * 1023.0, curUV.sample(s, uv).rg * 1023.0);
+                float3 rgb = mix(F0, F1, t);
+                accB += rgb;
+                float yy = 0.2627 * rgb.r + 0.6780 * rgb.g + 0.0593 * rgb.b;
+                float y10 = clamp(64.0 + 876.0 * yy, 64.0, 940.0);
+                outY.write(float4(y10 / 1023.0, 0.0, 0.0, 1.0), p);
+            }
+        }
+        float3 avgB = accB / 4.0;
+        float yyB = 0.2627 * avgB.r + 0.6780 * avgB.g + 0.0593 * avgB.b;
+        float cbB = -0.13963 * avgB.r - 0.36037 * avgB.g + 0.5 * avgB.b;
+        float crB = 0.5 * avgB.r - 0.45979 * avgB.g - 0.04021 * avgB.b;
+        float u10B = clamp(512.0 + 896.0 * cbB, 64.0, 960.0);
+        float v10B = clamp(512.0 + 896.0 * crB, 64.0, 960.0);
+        outUV.write(float4(u10B / 1023.0, v10B / 1023.0, 0.0, 1.0), gid);
+        return;
+    }
     float2 sc = float2(scaleX, scaleY);
     float2 uvC = (float2(p0) + 1.0) / wh;
 

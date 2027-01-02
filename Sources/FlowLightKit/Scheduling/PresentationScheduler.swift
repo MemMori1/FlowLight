@@ -204,11 +204,21 @@ public final class PresentationScheduler {
             if !analysis.isSceneCut {
                 madEMA = madEMA.map { $0 * 0.95 + analysis.mad * 0.05 } ?? analysis.mad
             }
-            // 缺帧间隙步数：唯一帧间隔 ≈2–3 个源间隔 = 中间丢了 1–2 帧
-            // （入帧塌陷实测 in 24→12）。整数倍率 ≥3 时跨隙生成整段相位
-            // 平滑过渡，代替冻结等下一对再跳变；2×/RIFE 相位受限不做。
+            // 缺帧间隙步数（v0.15.6 回归修复）：v0.15.5 跨隙生成 gap*m-1 个
+            // 相位（5 个而非 2 个），且用计划间隔算 gapRatio——24fps 源在
+            // 名义 30 计划下唯一帧间隔 41.7/66ms 频繁触发，后端过载
+            // p99 29→53ms、采集唯一帧丢失 in 24→17、帧率识别吸附不到
+            // 标准值永不重规划，目标 90 永远达不到、大量填帧冻结（鸡生蛋）。
+            // 现在：①只有帧率已确认且与计划差 <4%（计划与真实源一致）时
+            // 缺帧才是真缺帧，才允许跨隙；②相位数量保持正常（plan.phases），
+            // 只把 slotSpan 拉长到 gap*interval 均匀铺（SVP uniform 思路），
+            // 绝不增加相位数给后端加负。整数倍率 ≥3 才做（2× 相位太少）。
+            let rateConfirmedMatchesPlan = rateEstimator.confirmedFPS.map {
+                plan.sourceFPS > 0 && abs($0 - plan.sourceFPS) / plan.sourceFPS < 0.04
+            } ?? false
             let gapSteps: Int = {
-                guard gapRatio > 1.6, gapRatio < 3.6, !effectiveCut,
+                guard rateConfirmedMatchesPlan,
+                      gapRatio > 1.6, gapRatio < 3.6, !effectiveCut,
                       let m = plan.integerMultiplier, m >= 3 else { return 1 }
                 return min(m >= 4 ? 2 : 3, max(2, Int(gapRatio.rounded())))
             }()
@@ -259,19 +269,24 @@ public final class PresentationScheduler {
             // 相位每对唯一源帧都推进（有理倍率节拍不因切镜漂移）。
             // ratio<2 时有些对 k=0（无插帧槽，如 1.6×），也必须推进，
             // 否则 pairIndex 卡在第一对、永远不插帧。
-            var phases = plan.isPassthrough ? [] : plan.phases(forPair: pairIndex)
+            let phases = plan.isPassthrough ? [] : plan.phases(forPair: pairIndex)
+            // 跨隙只拉长槽距：正常相位数均匀铺满 gap*interval，
+            // 后端工作量与普通对完全相同（v0.15.5 增相位是过载源头）。
             let slotSpan = Double(gapSteps) * interval
-            if gapSteps >= 2, let m = plan.integerMultiplier, m >= 3 {
-                let total = gapSteps * m
-                phases = (1..<total).map { Float($0) / Float(total) }
-            }
             if !plan.isPassthrough { pairIndex += 1 }
             expirePendingLocked(now: t)
             let backlog = !pendingRequests.isEmpty
-            if backlog, !effectiveCut, !phases.isEmpty {
+            // 切镜 / 积压改混合不冻结（v0.15.6，SVP Blend adjacent）：
+            // MetalFlow blendOnly 跳过光流只做相邻帧混合，便宜且保持
+            // 运动连续；填 prevUnique 冻结再跳变正是卡顿观感来源。
+            // 其他后端无混合路径，保持旧行为（切镜/积压填上一帧）。
+            let isMetalFlow = backend.id == .metalFlow
+            let blendOnly = isMetalFlow && (effectiveCut || backlog)
+            if backlog, !isMetalFlow, !effectiveCut, !phases.isEmpty {
                 stats.skippedBacklog += 1
             }
-            let wantInterp = !effectiveCut && !phases.isEmpty && !backlog
+            let wantInterp = !phases.isEmpty
+                && (isMetalFlow || (!effectiveCut && !backlog))
 
             var queuedInterp = false
             if wantInterp {
@@ -285,7 +300,8 @@ public final class PresentationScheduler {
                                           frame: nil, fillFrame: prevUnique))
                     }
                     let request = InterpolationRequest(previous: prevUnique, current: packet,
-                                                       phases: phases, outputs: outs)
+                                                       phases: phases, outputs: outs,
+                                                       blendOnly: blendOnly)
                     pending = (request, rid)
                     pendingRequests[rid] = t
                     queuedInterp = true
@@ -293,7 +309,7 @@ public final class PresentationScheduler {
                 }
             }
             if !queuedInterp {
-                // 切镜 / 输出缓冲不足 / 防积压跳过：不跑插帧，但相位槽仍要占——
+                // 非 MetalFlow 切镜/积压 / 输出缓冲不足：不跑插帧，但相位槽仍要占——
                 // 填上一唯一帧保持输出节拍，否则呈现侧只能重复 tick，
                 // 出帧掉到源帧率附近（2027-01-01 HDR 图案实测出 37fps）。
                 for phase in phases {

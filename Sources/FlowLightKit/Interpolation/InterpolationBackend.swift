@@ -23,12 +23,19 @@ public struct InterpolationRequest: @unchecked Sendable {
     public let current: FramePacket
     public let phases: [Float]
     public let outputs: [CVPixelBuffer]
+    /// 只做相邻帧线性混合、不跑光流（SVP「Blend adjacent frames」思路）：
+    /// 切镜对光流无意义、后端积压时光流太贵，混合至少保持运动连续，
+    /// 远好过填上一唯一帧冻结再跳变。仅 MetalFlow 实现；其他后端忽略
+    /// （调度器也只对 MetalFlow 发 blendOnly 请求）。
+    public let blendOnly: Bool
 
-    public init(previous: FramePacket, current: FramePacket, phases: [Float], outputs: [CVPixelBuffer]) {
+    public init(previous: FramePacket, current: FramePacket, phases: [Float],
+                outputs: [CVPixelBuffer], blendOnly: Bool = false) {
         self.previous = previous
         self.current = current
         self.phases = phases
         self.outputs = outputs
+        self.blendOnly = blendOnly
     }
 }
 

@@ -72,6 +72,40 @@ final class SourceRateEstimatorTests: XCTestCase {
 }
 
 extension SourceRateEstimatorTests {
+    /// v0.15.6 鸡生蛋回归：24fps 源唯一帧被后端过载压到 ~17fps
+    /// （每 10 帧丢 3 帧，间隔 41.7/83ms），均值 16.8 吸附不到，
+    /// 短间隔簇均值 41.7ms 仍须识别 24 触发重规划到 72。
+    func testDetects24WithDroppedUniqueFrames() {
+        var est = SourceRateEstimator()
+        var confirmed: Double?
+        for i in 0..<240 where ![3, 6, 9].contains(i % 10) {
+            if let c = est.feed(hostTime: Double(i) / 24.0, isDuplicate: false) { confirmed = c }
+        }
+        XCTAssertEqual(confirmed ?? 0, 24, accuracy: 0.1)
+    }
+
+    /// 同上但 160Hz 采集网格量化（间隔 37.5/43.75/81.25ms 混合）仍识别 24。
+    func testDetects24DroppedOn160HzGrid() {
+        var est = SourceRateEstimator()
+        var confirmed: Double?
+        for i in 0..<240 where ![3, 6, 9].contains(i % 10) {
+            let t = (Double(i) / 24.0 * 160.0).rounded() / 160.0
+            if let c = est.feed(hostTime: t, isDuplicate: false) { confirmed = c }
+        }
+        XCTAssertNotNil(confirmed)
+        XCTAssertEqual(confirmed ?? 0, 24, accuracy: 0.1)
+    }
+
+    /// 真 30 源丢帧压到 21fps：簇均值 33ms 识别 30，不误判 24。
+    func testDetects30WithDroppedFramesNot24() {
+        var est = SourceRateEstimator()
+        var confirmed: Double?
+        for i in 0..<300 where ![3, 6, 9].contains(i % 10) {
+            if let c = est.feed(hostTime: Double(i) / 30.0, isDuplicate: false) { confirmed = c }
+        }
+        XCTAssertEqual(confirmed ?? 0, 30, accuracy: 0.1)
+    }
+
     func testMeanIntervalOnQuantizedGrid() {
         // 23.976fps 内容以 30Hz 网格投递：dt 33/66ms 交替，均值应 ≈41.7ms
         var est = SourceRateEstimator()

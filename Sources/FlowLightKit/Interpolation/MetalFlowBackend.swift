@@ -203,6 +203,32 @@ public final class MetalFlowBackend: InterpolationBackend {
             completion(.failure(.backendFailed(.metalFlow, -1, "outputs/phases 不一致")))
             return
         }
+        if request.blendOnly {
+            // 切镜/积压混合（SVP Blend adjacent）：跳过 RGBA 转换与
+            // VTOpticalFlow（省大头算力），着色器 blendOnly 分支同点
+            // mix(F0,F1,t)；fwd/bwd 传空 flow 缓冲占位（着色器早期
+            // 返回不采样）。inFlight/teardown 语义与正常路径一致：
+            // teardown 会等本请求完成（上限 0.5s），completion 必回调。
+            inflightCond.lock()
+            if tearingDown {
+                inflightCond.unlock()
+                completion(.failure(.backendFailed(.metalFlow, -9, "tearing down")))
+                return
+            }
+            inFlight += 1
+            inflightCond.unlock()
+            guard let fwd = Self.makeBuffer(flowDestAttrs),
+                  let bwd = Self.makeBuffer(flowDestAttrs) else {
+                finishInFlight()
+                completion(.failure(.backendFailed(.metalFlow, -5, "blend flow buffer nil")))
+                return
+            }
+            warp(request: request, fwd: fwd, bwd: bwd, warpPipeline: warpPipeline) { [weak self] result in
+                self?.finishInFlight()
+                completion(result)
+            }
+            return
+        }
         let tSubmit = MonotonicClock.now()
         cacheLock.lock()
         let hitCache = cachedBufferID == ObjectIdentifier(request.previous.buffer)
@@ -385,6 +411,8 @@ public final class MetalFlowBackend: InterpolationBackend {
             enc.setBytes(&sg, length: 4, index: 3)
             enc.setBytes(&mf, length: 4, index: 4)
             enc.setBytes(&cm, length: 4, index: 5)
+            var bo: Float = request.blendOnly ? 1 : 0
+            enc.setBytes(&bo, length: 4, index: 6)
             enc.dispatchThreads(MTLSize(width: outW, height: outH, depth: 1),
                                 threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
             enc.endEncoding()
@@ -484,6 +512,8 @@ public final class MetalFlowBackend: InterpolationBackend {
             enc.setBytes(&sg, length: 4, index: 3)
             enc.setBytes(&mf, length: 4, index: 4)
             enc.setBytes(&cm, length: 4, index: 5)
+            var bo: Float = request.blendOnly ? 1 : 0
+            enc.setBytes(&bo, length: 4, index: 6)
             enc.dispatchThreads(MTLSize(width: outW / 2, height: outH / 2, depth: 1),
                                 threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 1))
             enc.endEncoding()

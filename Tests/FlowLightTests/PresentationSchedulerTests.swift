@@ -4,11 +4,13 @@ import XCTest
 @testable import FlowLightKit
 
 private final class FakeBackend: InterpolationBackend {
-    let id: BackendID = .llfi
+    var backendID: BackendID = .llfi
+    var id: BackendID { backendID }
     var displayName: String { "Fake" }
     var submitCount = 0
     var lastPreviousID: UInt64 = 0
     var lastPhases: [Float] = []
+    var lastBlendOnly = false
     var holdCompletion = false
     private var pending: [(InterpolationRequest, (Result<InterpolationResult, FLError>) -> Void)] = []
 
@@ -24,6 +26,7 @@ private final class FakeBackend: InterpolationBackend {
         submitCount += 1
         lastPreviousID = request.previous.id
         lastPhases = request.phases
+        lastBlendOnly = request.blendOnly
         if holdCompletion { pending.append((request, completion)); return }
         finish(request, completion)
     }
@@ -402,26 +405,202 @@ extension PresentationSchedulerTests {
         XCTAssertFalse(FrameAnalysis.effectiveSceneCut(mad: 10, recentMadEMA: 1, gapRatio: 1))
     }
 
-    // 缺一帧（间隔 2 个源间隔）3× 时跨隙生成 5 个相位平滑过渡，
-    // 而不是冻结等下一对再跳变。
-    func testGapPairInterpolatesAcrossGap() {
-        // 24fps 源 3×（forced 3x 的 plan 构造：integerOnly 会选 4/2，
-        // 直接用 adaptive 24@72? 这里手工构造 RatePlan）
+    // 缺一帧（间隔 2 个源间隔）3× 且帧率已确认与计划一致时跨隙：
+    // 相位数量保持正常 2 个（只拉长槽距均匀铺），绝不增相位——
+    // v0.15.5 生成 5 相位把后端压过载是卡顿回归根因（v0.15.6）。
+    func testGapPairInterpolatesAcrossGapWithoutExtraPhases() {
         let plan = RatePlan(sourceFPS: 24, displayHz: 160, targetFPS: 72,
+                            ratio: 3, integerMultiplier: 3, judderFree: false, note: nil)
+        let backend = FakeBackend()
+        let sched = PresentationScheduler(plan: plan, backend: backend)
+        // 先喂 90 帧 24fps 让帧率识别确认 24（与计划一致）
+        for i in 0..<90 {
+            sched.submit(FakeBackend.makeFrame(id: UInt64(i + 1),
+                                               hostSeconds: Double(i) / 24.0,
+                                               luma: UInt8(40 + (i % 5) * 4)))
+        }
+        XCTAssertEqual(sched.snapshot().detectedSourceFPS, 24, accuracy: 0.1)
+        XCTAssertEqual(backend.lastPhases.count, 2)
+        // 缺一帧：间隔 2/24，跨隙但仍 2 个相位（1/3、2/3 铺满间隙）
+        sched.submit(FakeBackend.makeFrame(id: 200, hostSeconds: 91.0 / 24.0, luma: 48))
+        XCTAssertEqual(backend.lastPhases.count, 2)
+        XCTAssertEqual(backend.lastPhases.first ?? 0, Float(1.0 / 3.0), accuracy: 0.001)
+        XCTAssertEqual(backend.lastPhases.last ?? 0, Float(2.0 / 3.0), accuracy: 0.001)
+        XCTAssertEqual(sched.snapshot().gapInterpolated, 1)
+        XCTAssertEqual(sched.snapshot().sceneCuts, 0)
+    }
+
+    // 帧率未确认（名义 30 计划、真实 24 源间隔 66ms）时不触发跨隙：
+    // 这正是 v0.15.5 鸡生蛋的起点——计划与真实源不一致时「缺帧」
+    // 只是源本身慢，增相位只会过载后端、压低入帧、永不重规划。
+    func testGapNotTriggeredBeforeRateConfirmed() {
+        let plan = RatePlan(sourceFPS: 30, displayHz: 160, targetFPS: 90,
                             ratio: 3, integerMultiplier: 3, judderFree: false, note: nil)
         let backend = FakeBackend()
         let sched = PresentationScheduler(plan: plan, backend: backend)
         sched.submit(FakeBackend.makeFrame(id: 1, hostSeconds: 0, luma: 40))
         _ = sched.nextFrame(forTarget: 0)
-        // 正常一对：2 个相位
-        sched.submit(FakeBackend.makeFrame(id: 2, hostSeconds: 1.0 / 24.0, luma: 48))
+        // 间隔 66ms = 2 个计划间隔，旧版会生成 5 相位
+        sched.submit(FakeBackend.makeFrame(id: 2, hostSeconds: 2.0 / 30.0, luma: 48))
+        XCTAssertEqual(backend.submitCount, 1)
         XCTAssertEqual(backend.lastPhases.count, 2)
-        // 缺一帧：间隔 2/24，跨隙 5 个相位（1/6…5/6）
-        sched.submit(FakeBackend.makeFrame(id: 3, hostSeconds: 3.0 / 24.0, luma: 56))
-        XCTAssertEqual(backend.lastPhases.count, 5)
-        XCTAssertEqual(backend.lastPhases.first ?? 0, Float(1.0 / 6.0), accuracy: 0.001)
-        XCTAssertEqual(backend.lastPhases.last ?? 0, Float(5.0 / 6.0), accuracy: 0.001)
-        XCTAssertEqual(sched.snapshot().gapInterpolated, 1)
-        XCTAssertEqual(sched.snapshot().sceneCuts, 0)
+        XCTAssertEqual(sched.snapshot().gapInterpolated, 0)
+        XCTAssertEqual(sched.snapshot().detectedSourceFPS, 0)
+    }
+
+    // 切镜 MetalFlow 改混合不冻结（SVP Blend adjacent）；
+    // 非 MetalFlow 保持旧填帧（testSceneCutSkipsInterpolation 覆盖）。
+    func testSceneCutMetalFlowBlendsInsteadOfFreezing() {
+        let plan = makePlan(30, 60)
+        let backend = FakeBackend()
+        backend.backendID = .metalFlow
+        let sched = PresentationScheduler(plan: plan, backend: backend)
+        sched.submit(FakeBackend.makeFrame(id: 1, hostSeconds: 0, luma: 16))
+        _ = sched.nextFrame(forTarget: 0)
+        sched.submit(FakeBackend.makeFrame(id: 2, hostSeconds: 1.0 / 30.0, luma: 235))
+        XCTAssertEqual(sched.snapshot().sceneCuts, 1)
+        XCTAssertEqual(backend.submitCount, 1, "切镜应提交混合请求而非填帧冻结")
+        XCTAssertTrue(backend.lastBlendOnly)
+    }
+
+    // 后端积压 MetalFlow 改便宜混合保持运动连续，不填冻结帧；
+    // 非 MetalFlow 积压跳过行为不变（testBacklogSkipsInterpInsteadOfQueueing）。
+    func testBacklogMetalFlowBlendsInsteadOfFreezing() {
+        let plan = FrameRatePlanner.forced(sourceFPS: 30, displayHz: 160, multiplier: 4)
+        let backend = FakeBackend()
+        backend.backendID = .metalFlow
+        backend.holdCompletion = true
+        let sched = PresentationScheduler(plan: plan, backend: backend)
+        sched.submit(FakeBackend.makeFrame(id: 1, hostSeconds: 0, luma: 20))
+        sched.submit(FakeBackend.makeFrame(id: 2, hostSeconds: 1.0 / 30.0, luma: 32))
+        XCTAssertEqual(backend.submitCount, 1)
+        XCTAssertFalse(backend.lastBlendOnly, "正常对走光流")
+        // 上一对未完成（积压）：本对应提交 blendOnly 混合而非跳过冻结
+        sched.submit(FakeBackend.makeFrame(id: 3, hostSeconds: 2.0 / 30.0, luma: 44))
+        XCTAssertEqual(backend.submitCount, 2)
+        XCTAssertTrue(backend.lastBlendOnly)
+        XCTAssertEqual(sched.snapshot().skippedBacklog, 0)
+    }
+}
+
+extension PresentationSchedulerTests {
+    // MetalFlow blendOnly 端到端（真 GPU）：跳光流同点混合，
+    // 黑(16)+白(235) t=0.5 → 中灰；空 flow 缓冲占位不崩、必回调。
+    func testMetalFlowBlendOnly8Bit() throws {
+        let backend = MetalFlowBackend()
+        do {
+            try backend.prepare(InterpolationConfig(width: 320, height: 180,
+                                                    pixelFormat: .nv12,
+                                                    phases: [0.5], multiplier: 2))
+        } catch { throw XCTSkip("MetalFlow prepare 不可用: \(error)") }
+        defer { backend.teardown() }
+        func frame(id: UInt64, t: Double, luma: UInt8) -> FramePacket {
+            let buf = FakeBackend.makeBuffer(width: 320, height: 180)!
+            CVPixelBufferLockBaseAddress(buf, [])
+            if let y = CVPixelBufferGetBaseAddressOfPlane(buf, 0) {
+                let stride = CVPixelBufferGetBytesPerRowOfPlane(buf, 0)
+                let ptr = y.assumingMemoryBound(to: UInt8.self)
+                for r in 0..<180 { memset(ptr + r * stride, Int32(luma), 320) }
+            }
+            if let uv = CVPixelBufferGetBaseAddressOfPlane(buf, 1) {
+                let stride = CVPixelBufferGetBytesPerRowOfPlane(buf, 1)
+                let ptr = uv.assumingMemoryBound(to: UInt8.self)
+                for r in 0..<90 { memset(ptr + r * stride, 128, 320) }
+            }
+            CVPixelBufferUnlockBaseAddress(buf, [])
+            return FramePacket(id: id, pts: CMTime(value: Int64(t * 30), timescale: 30),
+                               hostTime: MonotonicClock.ticks(fromSeconds: t),
+                               format: VideoFormat(width: 320, height: 180,
+                                                   nominalFPS: 30, pixelFormat: .nv12),
+                               buffer: buf)
+        }
+        let outs = backend.dequeueOutputs(1)
+        XCTAssertEqual(outs.count, 1)
+        let sem = DispatchSemaphore(value: 0)
+        nonisolated(unsafe) var captured: Result<InterpolationResult, FLError>?
+        backend.submit(InterpolationRequest(previous: frame(id: 1, t: 0, luma: 16),
+                                            current: frame(id: 2, t: 1.0 / 30.0, luma: 235),
+                                            phases: [0.5], outputs: outs,
+                                            blendOnly: true)) { r in
+            captured = r
+            sem.signal()
+        }
+        XCTAssertEqual(sem.wait(timeout: .now() + 5), .success, "blendOnly 必须回调")
+        guard case .success(let result)? = captured else {
+            XCTFail("blendOnly 应成功: \(String(describing: captured))"); return
+        }
+        XCTAssertEqual(result.frames.count, 1)
+        let out = result.frames[0].buffer
+        CVPixelBufferLockBaseAddress(out, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(out, .readOnly) }
+        let base = CVPixelBufferGetBaseAddress(out)!.assumingMemoryBound(to: UInt8.self)
+        let stride = CVPixelBufferGetBytesPerRow(out)
+        let center = Int(base[90 * stride + 160 * 4 + 2])   // BGRA 的 R
+        XCTAssertTrue((100...160).contains(center), "中灰应约 127，实得 \(center)")
+    }
+
+    // 10-bit P010 blendOnly：warp_blend_p010 混合分支写 Y/UV 格式正确。
+    func testMetalFlowBlendOnly10Bit() throws {
+        let backend = MetalFlowBackend()
+        do {
+            try backend.prepare(InterpolationConfig(width: 320, height: 180,
+                                                    pixelFormat: .p010,
+                                                    phases: [0.5], multiplier: 2))
+        } catch { throw XCTSkip("MetalFlow prepare 不可用: \(error)") }
+        defer { backend.teardown() }
+        func frame(id: UInt64, t: Double, y10: UInt16) -> FramePacket {
+            var pb: CVPixelBuffer?
+            let attrs: [String: Any] = [
+                kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any](),
+                kCVPixelBufferMetalCompatibilityKey as String: true,
+            ]
+            let rc = CVPixelBufferCreate(kCFAllocatorDefault, 320, 180,
+                                         kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+                                         attrs as CFDictionary, &pb)
+            XCTAssertEqual(rc, kCVReturnSuccess)
+            let buf = pb!
+            CVPixelBufferLockBaseAddress(buf, [])
+            if let y = CVPixelBufferGetBaseAddressOfPlane(buf, 0) {
+                let stride = CVPixelBufferGetBytesPerRowOfPlane(buf, 0) / 2
+                let ptr = y.assumingMemoryBound(to: UInt16.self)
+                for r in 0..<180 { for c in 0..<320 { ptr[r * stride + c] = y10 << 6 } }
+            }
+            if let uv = CVPixelBufferGetBaseAddressOfPlane(buf, 1) {
+                let stride = CVPixelBufferGetBytesPerRowOfPlane(buf, 1) / 2
+                let ptr = uv.assumingMemoryBound(to: UInt16.self)
+                for r in 0..<90 { for c in 0..<320 { ptr[r * stride + c] = 512 << 6 } }
+            }
+            CVPixelBufferUnlockBaseAddress(buf, [])
+            return FramePacket(id: id, pts: CMTime(value: Int64(t * 30), timescale: 30),
+                               hostTime: MonotonicClock.ticks(fromSeconds: t),
+                               format: VideoFormat(width: 320, height: 180,
+                                                   nominalFPS: 30, pixelFormat: .p010),
+                               buffer: buf)
+        }
+        let outs = backend.dequeueOutputs(1)
+        XCTAssertEqual(outs.count, 1)
+        let sem = DispatchSemaphore(value: 0)
+        nonisolated(unsafe) var captured: Result<InterpolationResult, FLError>?
+        backend.submit(InterpolationRequest(previous: frame(id: 1, t: 0, y10: 64),
+                                            current: frame(id: 2, t: 1.0 / 30.0, y10: 940),
+                                            phases: [0.5], outputs: outs,
+                                            blendOnly: true)) { r in
+            captured = r
+            sem.signal()
+        }
+        XCTAssertEqual(sem.wait(timeout: .now() + 5), .success, "blendOnly 必须回调")
+        guard case .success(let result)? = captured else {
+            XCTFail("blendOnly 应成功: \(String(describing: captured))"); return
+        }
+        XCTAssertEqual(result.frames.count, 1)
+        let out = result.frames[0].buffer
+        CVPixelBufferLockBaseAddress(out, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(out, .readOnly) }
+        let yBase = CVPixelBufferGetBaseAddressOfPlane(out, 0)!
+            .assumingMemoryBound(to: UInt16.self)
+        let stride = CVPixelBufferGetBytesPerRowOfPlane(out, 0) / 2
+        let centerY10 = Int(yBase[90 * stride + 160]) >> 6
+        XCTAssertTrue((400...620).contains(centerY10),
+                      "P010 中灰 Y10 应约 502，实得 \(centerY10)")
     }
 }
