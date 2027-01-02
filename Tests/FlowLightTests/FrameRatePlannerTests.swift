@@ -96,32 +96,51 @@ final class FrameRatePlannerTests: XCTestCase {
     // MARK: - 自适应目标帧率
 
     func testAdaptive30at160() {
-        // 目标 = min(160, 30×4) = 120fps，4.00× 整数（可走 LLFI）
+        // 节拍对齐：120fps 不整除 160Hz（停留 1/1/2 刷新交替 = judder），
+        // 对齐到整数分频 80fps（2.67×，恒停 2 刷新），数字低但节拍均匀。
         let p = FrameRatePlanner.adaptive(sourceFPS: 30, displayHz: 160)
-        XCTAssertEqual(p.targetFPS, 120, accuracy: 0.01)
-        XCTAssertEqual(p.ratio, 4, accuracy: 0.001)
-        XCTAssertEqual(p.integerMultiplier, 4)
+        XCTAssertEqual(p.targetFPS, 80, accuracy: 0.01)
+        XCTAssertEqual(p.ratio, 80.0 / 30.0, accuracy: 0.001)
+        XCTAssertNil(p.integerMultiplier)
+        XCTAssertTrue(p.judderFree)
         XCTAssertFalse(p.isPassthrough)
-        XCTAssertEqual(p.phases, [0.25, 0.5, 0.75])
+    }
+
+    func testAdaptive23976at160AlignsTo80() {
+        // 电影源 23.976：上限 95.9 → 对齐 80fps（3.34×），节拍均匀
+        let p = FrameRatePlanner.adaptive(sourceFPS: 23.976, displayHz: 160)
+        XCTAssertEqual(p.targetFPS, 80, accuracy: 0.01)
+        XCTAssertTrue(p.judderFree)
+    }
+
+    func testForced24x3at160JudderNote() {
+        // 24×3=72fps@160Hz 不整除：提示切 144Hz（72×2）或用自适应
+        let p = FrameRatePlanner.forced(sourceFPS: 24, displayHz: 160, multiplier: 3)
+        XCTAssertEqual(p.targetFPS, 72, accuracy: 0.01)
+        XCTAssertFalse(p.judderFree)
+        XCTAssertTrue(p.note?.contains("144") ?? false)
+        // 72@144 整除，无提示
+        let q = FrameRatePlanner.forced(sourceFPS: 24, displayHz: 144, multiplier: 3)
+        XCTAssertTrue(q.judderFree)
+        XCTAssertNil(q.note)
     }
 
     func testAdaptive24at120() {
-        // 目标 = min(120, 24×4) = 96fps，4.00×
+        // 上限 96 不整除 120 → 对齐 60fps（2.5×，恒停 2 刷新）
         let p = FrameRatePlanner.adaptive(sourceFPS: 24, displayHz: 120)
-        XCTAssertEqual(p.targetFPS, 96, accuracy: 0.01)
-        XCTAssertEqual(p.integerMultiplier, 4)
-        // 24@160 同理 96fps
+        XCTAssertEqual(p.targetFPS, 60, accuracy: 0.01)
+        XCTAssertTrue(p.judderFree)
+        // 24@160 上限 96 → 对齐 80fps
         let q = FrameRatePlanner.adaptive(sourceFPS: 24, displayHz: 160)
-        XCTAssertEqual(q.targetFPS, 96, accuracy: 0.01)
-        XCTAssertEqual(q.integerMultiplier, 4)
+        XCTAssertEqual(q.targetFPS, 80, accuracy: 0.01)
+        XCTAssertTrue(q.judderFree)
     }
 
     func testAdaptive60at160CappedAt120() {
-        // 不硬冲 2.67×/160fps：源 ≥59fps 预算保护，封顶 120fps → 2.00×（可走 LLFI）
+        // 源 ≥59fps 封顶 120，再对齐分频 → 80fps（1.33×，恒停 2 刷新）
         let p = FrameRatePlanner.adaptive(sourceFPS: 60, displayHz: 160)
-        XCTAssertEqual(p.targetFPS, 120, accuracy: 0.01)
-        XCTAssertEqual(p.ratio, 2, accuracy: 0.001)
-        XCTAssertEqual(p.integerMultiplier, 2)
+        XCTAssertEqual(p.targetFPS, 80, accuracy: 0.01)
+        XCTAssertTrue(p.judderFree)
         XCTAssertNotNil(p.note)
     }
 
@@ -162,13 +181,13 @@ final class FrameRatePlannerTests: XCTestCase {
     }
 
     func testAdaptiveDegradeCap120() {
-        // 看门狗降级一级：maxTargetFPS=120 再降一档
+        // 看门狗降级一级：maxTargetFPS=120 再对齐分频 → 80fps
         let p = FrameRatePlanner.adaptive(sourceFPS: 50, displayHz: 160, maxTargetFPS: 120)
-        XCTAssertEqual(p.targetFPS, 120, accuracy: 0.01)
-        XCTAssertEqual(p.ratio, 2.4, accuracy: 0.001)
+        XCTAssertEqual(p.targetFPS, 80, accuracy: 0.01)
+        XCTAssertEqual(p.ratio, 1.6, accuracy: 0.001)
         XCTAssertNil(p.integerMultiplier)
         let q = FrameRatePlanner.adaptive(sourceFPS: 40, displayHz: 160, maxTargetFPS: 120)
-        XCTAssertEqual(q.targetFPS, 120, accuracy: 0.01)
-        XCTAssertEqual(q.integerMultiplier, 3)
+        XCTAssertEqual(q.targetFPS, 80, accuracy: 0.01)
+        XCTAssertEqual(q.integerMultiplier, 2)
     }
 }

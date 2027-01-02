@@ -108,8 +108,9 @@ public enum FrameRatePlanner {
                         judderFree: true, note: isInteger ? nil : "有理倍率 \(String(format: "%.3f", ratio))×")
     }
 
-    /// 自适应目标帧率：目标 = min(显示刷新率, 源 × maxMultiplier)，有理倍率经 MetalFlow 实现
-    /// （如 30fps@160Hz → 4.00×/120fps、24@160 → 4.00×/96fps、50@160 → 3.20×/160fps）。
+    /// 自适应目标帧率：目标 = min(显示刷新率, 源 × maxMultiplier) 再向下对齐到
+    /// 刷新率整数分频（节拍均匀），有理倍率经 MetalFlow 实现
+    /// （如 24fps@160Hz → 3.33×/80fps、30@160 → 2.67×/80fps、50@160 → 3.20×/160fps）。
     /// 恰为整数倍时 integerMultiplier 有值：2×/4× 管线可走 LLFI，3× 无 LLFI 走 MetalFlow 两相位。
     /// 预算上限：源 ≥59fps 时每对源帧预算 ≤16.9ms，MetalFlow 光流+合成 p50 已接近预算，
     /// 故默认目标封顶 120fps（如 60@160 → 2.00×/120fps 可走 LLFI，不硬冲 2.67×/160fps）；
@@ -127,7 +128,17 @@ public enum FrameRatePlanner {
         }
         let cap = maxTargetFPS ?? (sourceFPS >= 59 ? 120 : Double.infinity)
         let uncapped = min(displayHz, sourceFPS * max(1, maxMultiplier))
-        let target = min(uncapped, cap)
+        // 节拍对齐（2027-01-02）：目标取「刷新率整数分频」中不超过上限的最高档，
+        // 每帧在屏幕上停留的刷新数恒定。旧版 24fps@160Hz 自适应冲 96fps、
+        // 30fps 冲 120fps，都不整除 160，帧停留 1/2 刷新交替 = judder，
+        // 数字高但观感不流畅。24→80fps（3.33×，停 2 刷新）、30→80fps（2.67×）。
+        // 分频档低于源×1.05 时（如源 50@160 上限 160→80 仍 >50 正常；
+        // 源 100@160 上限 120→80 <源）回退旧目标，不为对齐牺牲到低于源。
+        var target = min(uncapped, cap)
+        var k = 1
+        while displayHz / Double(k) > target + 0.001 { k += 1 }
+        let aligned = displayHz / Double(k)
+        if aligned >= sourceFPS * 1.05 { target = aligned }
         let ratio = target / sourceFPS
         if ratio < 1.05 {
             let note = cap < uncapped ? "自适应目标封顶 \(fmt(cap))fps ≤ 源帧率，直通" : nil
@@ -152,8 +163,21 @@ public enum FrameRatePlanner {
         let target = sourceFPS * Double(m)
         let r = displayHz / target
         let ok = abs(r - r.rounded()) < 0.005
+        // 不整除刷新率时帧停留时长交替（judder）：如 24×3=72fps@160Hz。
+        // 给出可执行的对齐建议：切到 target 整数倍的刷新档，或用自适应。
+        var note: String? = nil
+        if !ok, m > 1 {
+            if let hz = commonRefreshRates.first(where: {
+                let q = $0 / target
+                return q >= 1 && abs(q - q.rounded()) < 0.005
+            }) {
+                note = "\(fmt(target))fps@\(fmt(displayHz))Hz 节拍不均；切 \(fmt(hz))Hz 或用自适应对齐"
+            } else {
+                note = "\(fmt(target))fps@\(fmt(displayHz))Hz 节拍不均；自适应可对齐刷新率"
+            }
+        }
         return RatePlan(sourceFPS: sourceFPS, displayHz: displayHz, targetFPS: target,
-                        ratio: Double(m), integerMultiplier: m, judderFree: ok, note: nil)
+                        ratio: Double(m), integerMultiplier: m, judderFree: ok, note: note)
     }
 
     /// 强制倍率的预算封顶版（2027-01-02 丢帧修复）：

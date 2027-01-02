@@ -43,6 +43,12 @@ final class PipelineCoordinator {
     private var watchdogGate = WatchdogGate()
     private var currentPlanPassthrough = true
     private var restartAction: (() -> Void)?
+    /// 实测真实源帧率（唯一帧率吸附标准值，如电影源 23.976 而非窗口名义 30）。
+    /// 调度器确认后由 watchdogTick 写入并重规划；手动换源时清空重新识别。
+    private var detectedSourceFPS: Double?
+    private var currentPlanSourceFPS: Double = 0
+    private var currentPlanTargetFPS: Double = 0
+    private var lastRateReplanAt: Double = 0
 
     // FR-14 设备档案 / 插帧参数；FR-21 录制源
     var formatPreference: ((String) -> String?)?
@@ -91,7 +97,7 @@ final class PipelineCoordinator {
 
     func selectDisplay(_ display: SCDisplay) {
         stopCurrent()
-        if watchdogRestart { watchdogRestart = false } else { degradeLevel = 0 }
+        if watchdogRestart { watchdogRestart = false } else { degradeLevel = 0; detectedSourceFPS = nil }
         let s = ScreenCaptureSource(display: display)
         let fmt = s.availableFormats[0]
         currentDeviceID = s.id
@@ -108,7 +114,7 @@ final class PipelineCoordinator {
 
     func selectWindow(_ window: SCWindow) {
         stopCurrent()
-        if watchdogRestart { watchdogRestart = false } else { degradeLevel = 0 }
+        if watchdogRestart { watchdogRestart = false } else { degradeLevel = 0; detectedSourceFPS = nil }
         let s = WindowCaptureSource(window: window)
         let fmt = s.availableFormats[0]
         currentDeviceID = s.id
@@ -120,7 +126,7 @@ final class PipelineCoordinator {
 
     func selectDevice(_ dev: AVCaptureDevice) {
         stopCurrent()
-        if watchdogRestart { watchdogRestart = false } else { degradeLevel = 0 }
+        if watchdogRestart { watchdogRestart = false } else { degradeLevel = 0; detectedSourceFPS = nil }
         restartAction = { [weak self] in self?.selectDevice(dev) }
         let s = UVCCaptureSource(device: dev)
         let pref = formatPreference?(dev.uniqueID)
@@ -137,7 +143,7 @@ final class PipelineCoordinator {
 
     func selectTestPattern(_ kind: TestPatternKind, reason: String = "手动选择", hdr: Bool = false) {
         stopCurrent()
-        if watchdogRestart { watchdogRestart = false } else { degradeLevel = 0 }
+        if watchdogRestart { watchdogRestart = false } else { degradeLevel = 0; detectedSourceFPS = nil }
         restartAction = { [weak self] in self?.selectTestPattern(kind, reason: reason, hdr: hdr) }
         let s = TestPatternSource()
         let fmt = hdr ? s.availableFormats[4] : s.availableFormats[kind.formatIndex]
@@ -192,17 +198,20 @@ final class PipelineCoordinator {
 
     private func setupPipeline(source: CaptureSource, format: VideoFormat) {
         displayHz = Double(NSScreen.main?.maximumFramesPerSecond ?? 60)
+        // 计划一律按实测源帧率（识别后），名义值只是识别前的初始猜测：
+        // 24fps 电影源名义 30 时 x3 标称 90fps、相位全错（2027-01-02）。
+        let sourceFPS = detectedSourceFPS ?? format.nominalFPS
         let plan: RatePlan
         switch interpolationMode {
         case .auto:
-            var p = FrameRatePlanner.plan(sourceFPS: format.nominalFPS, displayHz: displayHz,
+            var p = FrameRatePlanner.plan(sourceFPS: sourceFPS, displayHz: displayHz,
                                           capability: .integerOnly(maxMultiplier: 4))
             // P0 实测：60fps 源做 2×→120fps 的每帧预算只有 8.33ms，而 LLFI 1080p 2× 约 12ms
             // （MetalFlow 更慢 15–20ms）→ 跟不上。自动模式下 60fps 源直接直通（120Hz 屏上每帧显示 2 次，无抖动）。
             // 自动不走有理倍率：160Hz 屏 + 30fps 源会选到 4×（120fps），LLFI 4× 实测 35ms > 33ms 预算 → 掉帧；
             // 想填满刷新率用自适应模式（用户显式选择，预算风险由封顶 + 看门狗兜底）。
-            if format.nominalFPS >= 59, !p.isPassthrough {
-                p = FrameRatePlanner.forced(sourceFPS: format.nominalFPS, displayHz: displayHz, multiplier: 1)
+            if sourceFPS >= 59, !p.isPassthrough {
+                p = FrameRatePlanner.forced(sourceFPS: sourceFPS, displayHz: displayHz, multiplier: 1)
             }
             plan = p
         case .adaptive:
@@ -210,22 +219,24 @@ final class PipelineCoordinator {
             // 降级阶梯：1 级倍率上限 3×+封顶 120，2 级倍率上限 2×+封顶 90，3 级直通，均不黑屏。
             // （旧版 1 级只封顶 120，30fps 源目标本来就是 120，降级等于没降。）
             if degradeLevel >= 3 {
-                plan = FrameRatePlanner.forced(sourceFPS: format.nominalFPS, displayHz: displayHz, multiplier: 1)
+                plan = FrameRatePlanner.forced(sourceFPS: sourceFPS, displayHz: displayHz, multiplier: 1)
             } else {
                 plan = FrameRatePlanner.adaptive(
-                    sourceFPS: format.nominalFPS, displayHz: displayHz,
+                    sourceFPS: sourceFPS, displayHz: displayHz,
                     maxMultiplier: degradeLevel == 0 ? 4 : (degradeLevel == 1 ? 3 : 2),
                     maxTargetFPS: degradeLevel == 0 ? nil : (degradeLevel == 1 ? 120 : 90))
             }
-        case .off: plan = FrameRatePlanner.forced(sourceFPS: format.nominalFPS, displayHz: displayHz, multiplier: 1)
+        case .off: plan = FrameRatePlanner.forced(sourceFPS: sourceFPS, displayHz: displayHz, multiplier: 1)
         case .x2, .x3, .x4:
             // 强制倍率走预算封顶版：目标不超过刷新率、60fps 源封顶 120fps，
             // 降级每升一级倍率降一档（见 FrameRatePlanner.forcedCapped）。
             let m = interpolationMode == .x2 ? 2 : (interpolationMode == .x3 ? 3 : 4)
-            plan = FrameRatePlanner.forcedCapped(sourceFPS: format.nominalFPS, displayHz: displayHz,
+            plan = FrameRatePlanner.forcedCapped(sourceFPS: sourceFPS, displayHz: displayHz,
                                                  multiplier: m, degradeLevel: degradeLevel)
         }
         currentPlanPassthrough = plan.isPassthrough
+        currentPlanSourceFPS = plan.sourceFPS
+        currentPlanTargetFPS = plan.targetFPS
         // 顶栏/HUD 标明实际倍率与目标帧率（自适应带前缀，降级后在下方追加标记）
         let baseLabel = plan.isPassthrough ? "直通"
             : String(format: "%.2f× → %d fps", plan.ratio, Int(plan.targetFPS.rounded()))
@@ -239,10 +250,13 @@ final class PipelineCoordinator {
         else if let note = plan.note, interpolationMode != .auto {
             // 封顶/降级原因写进标签（如「4.00× → 120 fps」被封顶时实际倍率已在前面，
             // 这里补一句为什么），避免用户以为选的倍率没生效又不知道原因。
-            if note.contains("降级") || note.contains("封顶") { planLabel += "（\(note)）" }
+            if note.contains("降级") || note.contains("封顶") || note.contains("节拍") { planLabel += "（\(note)）" }
             else if degradeLevel >= 1 { planLabel += "（降级）" }
         }
         else if degradeLevel >= 1 { planLabel += "（降级）" }
+        if let detected = detectedSourceFPS, abs(detected - format.nominalFPS) / format.nominalFPS > 0.04 {
+            planLabel += String(format: "（源 %.2ffps 实测）", detected)
+        }
         let sched = PresentationScheduler(plan: plan, backend: backend)
         scheduler = sched
         startTime = MonotonicClock.now()
@@ -301,7 +315,7 @@ final class PipelineCoordinator {
             // ① 仅整数倍 + ≤1080p + NV12 → LLFI（降级时跳过）。
             // 4× 例外：LLFI 1080p 4× 实测 ~35ms > 30fps 源 33ms/对预算，必然掉帧被看门狗降级，
             // 故源 ≥29fps 的 4× 直接走 MetalFlow（~21ms/对）；24fps 源预算 41.7ms 仍走 LLFI。
-            let llfiRateOK = integerM == 2 || (integerM == 4 && format.nominalFPS < 29)
+            let llfiRateOK = integerM == 2 || (integerM == 4 && plan.sourceFPS < 29)
             if llfiRateOK,
                degradeLevel < 1, format.pixelFormat == .nv12, format.width <= 1920, format.height <= 1080 {
                 let b = LLFIBackend()
@@ -357,6 +371,19 @@ final class PipelineCoordinator {
     func watchdogTick() {
         guard let s = scheduler?.snapshot() else { return }
         let now = MonotonicClock.now()
+        // 真实源帧率与计划不符（如名义 30 实测 23.976）→ 按实测重规划一次。
+        // 冷却 10 秒防内容帧率切换（预告片/正片）时反复重启管线。
+        if s.detectedSourceFPS > 0, currentPlanSourceFPS > 0,
+           abs(s.detectedSourceFPS - currentPlanSourceFPS) / currentPlanSourceFPS > 0.04,
+           now - startTime > 4, now - lastRateReplanAt > 10 {
+            NSLog("FlowLight: 源帧率实测 %.3ffps（计划 %.3f），按实测重规划",
+                  s.detectedSourceFPS, currentPlanSourceFPS)
+            detectedSourceFPS = s.detectedSourceFPS
+            lastRateReplanAt = now
+            watchdogRestart = true   // 保留 degradeLevel 与 detectedSourceFPS
+            restartAction?()
+            return
+        }
         // 迟到丢帧全额 + 防积压跳过 1/4 计「跟不上」（见 DegradePolicy.badDelta）。
         // 宽限期内也要同步基线，否则宽限结束时 delta = 启动以来全部丢帧，必然误降级。
         let dDrop = s.droppedLate >= lastDroppedLate ? s.droppedLate - lastDroppedLate : 0
@@ -382,9 +409,9 @@ final class PipelineCoordinator {
     @discardableResult
     func autoMatchRefreshRate() -> Bool {
         guard let fmt = currentFormat else { return false }
-        let plan = FrameRatePlanner.plan(sourceFPS: fmt.nominalFPS, displayHz: displayHz,
-                                         capability: .integerOnly(maxMultiplier: 4))
-        let target = plan.isPassthrough ? fmt.nominalFPS : plan.targetFPS
+        // 按当前实际计划目标匹配（如 24×3=72fps → 切 144Hz 整除），
+        // 旧版另算 integerOnly 计划，与用户当前模式脱节、切了也不对齐。
+        let target = currentPlanTargetFPS > 0 ? currentPlanTargetFPS : fmt.nominalFPS
         guard let mode = DisplayModeController.bestMode(for: target) else {
             NSLog("FlowLight: 刷新率已匹配（目标 %.0f fps，当前 %.0f Hz）", target, displayHz)
             return false
@@ -414,7 +441,7 @@ final class PipelineCoordinator {
         st.memoryMB = ProcessMetrics.footprintMB()
         if let s = scheduler?.snapshot() {
             let elapsed = max(0.001, MonotonicClock.now() - startTime)
-            st.inFPS = Double(s.submitted) / elapsed
+            st.inFPS = Double(s.submitted - s.duplicates) / elapsed   // 唯一帧率（重复帧不算入帧）
             st.outFPS = Double(s.presented) / elapsed
             st.interpP50Ms = s.interpP50Ms
             st.dropped = s.droppedLate
@@ -428,7 +455,7 @@ final class PipelineCoordinator {
     func hudText(presented: UInt64, metalFX: UInt64, gpuMs: Double = 0, presentP50: Double = 0) -> String {
         guard let s = scheduler?.snapshot() else { return "\(sourceLabel) · \(modeLabel)" }
         let elapsed = max(0.001, MonotonicClock.now() - startTime)
-        let inFPS = Double(s.submitted) / elapsed
+        let inFPS = Double(s.submitted - s.duplicates) / elapsed
         let outFPS = Double(s.presented) / elapsed
         let audioState = audio == nil ? "关" : "开"
         let base = String(format: "%@\n%@ · %@ · 显示 %.0fHz · MetalFX %llu · 音频 %@\n入 %.0f / 出 %.0f fps · 插帧 p50 %.1fms · 丢 %llu · 重复 %llu\nGPU %.1fms · CPU %.0f%% · 内存 %.0fMB · 呈现延迟(超Δ) p50 %.1fms",

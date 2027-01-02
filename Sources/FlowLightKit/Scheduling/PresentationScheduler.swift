@@ -18,6 +18,9 @@ public final class PresentationScheduler {
         public var interpP50Ms: Double = 0
         public var interpP99Ms: Double = 0
         public var queued: Int = 0
+        /// 实测唯一帧率吸附的标准源帧率（23.976/24/25/30…）；0 = 尚未确认。
+        /// 与 plan.sourceFPS 差 >4% 时上层应按实测值重规划（24fps 源被当 30 的修复）。
+        public var detectedSourceFPS: Double = 0
     }
 
     private struct Slot {
@@ -51,6 +54,16 @@ public final class PresentationScheduler {
     private var pendingRequests: Set<UInt64> = []
     private var stats = Stats()
     private var interpSamples: [Double] = []
+    /// 真实源帧率识别 + 理想时间网格（2027-01-02 90fps 不流畅修复）：
+    /// 24fps 内容在 160Hz 屏上每帧停 6/7 个刷新（37.5/43.75ms 交替），
+    /// 采集时间戳自带这种不均；相位槽按真实时间戳切分就把不均带进输出。
+    /// 改为唯一帧落在理想网格上（间隔 = 实测唯一帧间隔 EMA），相位均匀切分；
+    /// 网格与真实时间漂移 >0.75 间隔（源丢帧/暂停/seek）时重新锚定。
+    private var rateEstimator = SourceRateEstimator()
+    private var lastUniqueFrame: FramePacket?
+    private var lastUniqueTime: Double?
+    private var gridTime: Double?
+    private var intervalEMA: Double?
     // FL_PERF_LOG=1 诊断：源帧 MAD 均值（判重复/切镜的依据）
     private var perfMadSum = 0.0
     private var perfMadCount = 0
@@ -81,6 +94,11 @@ public final class PresentationScheduler {
         pendingRequests.removeAll()
         pairIndex = 0
         lastFrame = nil
+        lastUniqueFrame = nil
+        lastUniqueTime = nil
+        gridTime = nil
+        intervalEMA = nil
+        rateEstimator.reset()
         lastPresented = nil
         lastPresentedPTS = nil
         stats = Stats()
@@ -97,23 +115,55 @@ public final class PresentationScheduler {
         stats.submitted += 1
         let t = MonotonicClock.seconds(fromTicks: packet.hostTime)
 
-        if let prev = lastFrame {
+        if let prev = lastFrame, let prevUnique = lastUniqueFrame {
             let analysis = FrameAnalysis.compare(prev.buffer, packet.buffer)
-            if analysis.isDuplicate { stats.duplicates += 1 }
-            if analysis.isSceneCut { stats.sceneCuts += 1 }
             perfMadSum += analysis.mad; perfMadCount += 1
+            rateEstimator.feed(hostTime: t, isDuplicate: analysis.isDuplicate)
+            if let detected = rateEstimator.confirmedFPS {
+                stats.detectedSourceFPS = detected
+            }
+            if analysis.isDuplicate {
+                // 重复帧不占时间轴：内容没变就没有新的一步。旧版给重复对也排相位槽
+                // 填上一帧，24fps 内容以 30Hz 投递时每秒多出 6 组假步进、节拍全乱。
+                // 呈现侧队列里的槽已覆盖这段时间，画面保持即可。
+                stats.duplicates += 1
+                lastFrame = packet
+                trimLocked()
+                lock.unlock()
+                return
+            }
+            if analysis.isSceneCut { stats.sceneCuts += 1 }
 
-            // 相位每对源帧都推进（有理倍率节拍不因重复/切镜漂移）。
+            // 理想网格推进：间隔取实测唯一帧间隔 EMA（重规划前 plan 可能还是名义 30，
+            // EMA 先把节拍拉回真实 41.7ms；重规划后与 plan 一致）。
+            if let lastT = lastUniqueTime {
+                let dt = t - lastT
+                if dt > 0.004, dt < 0.25 {
+                    intervalEMA = intervalEMA.map { $0 * 0.7 + dt * 0.3 } ?? dt
+                }
+            }
+            let interval = intervalEMA ?? (plan.sourceFPS > 0 ? 1.0 / plan.sourceFPS : 1.0 / 30.0)
+            var gridPrev = gridTime ?? t - interval
+            var gridNext = gridPrev + interval
+            if abs(t - gridNext) > interval * 0.75 {
+                // 源丢帧 / 暂停 / seek：重新锚定到真实时间，不追赶旧网格。
+                gridNext = t
+                gridPrev = t - interval
+            }
+            gridTime = gridNext
+            lastUniqueTime = t
+            lastUniqueFrame = packet
+
+            // 相位每对唯一源帧都推进（有理倍率节拍不因切镜漂移）。
             // ratio<2 时有些对 k=0（无插帧槽，如 1.6×），也必须推进，
             // 否则 pairIndex 卡在第一对、永远不插帧。
             let phases = plan.isPassthrough ? [] : plan.phases(forPair: pairIndex)
             if !plan.isPassthrough { pairIndex += 1 }
-            let prevT = MonotonicClock.seconds(fromTicks: prev.hostTime)
             let backlog = !pendingRequests.isEmpty
-            if backlog, !analysis.isDuplicate, !analysis.isSceneCut, !phases.isEmpty {
+            if backlog, !analysis.isSceneCut, !phases.isEmpty {
                 stats.skippedBacklog += 1
             }
-            let wantInterp = !analysis.isDuplicate && !analysis.isSceneCut && !phases.isEmpty && !backlog
+            let wantInterp = !analysis.isSceneCut && !phases.isEmpty && !backlog
 
             var queuedInterp = false
             if wantInterp {
@@ -122,10 +172,10 @@ public final class PresentationScheduler {
                     let rid = nextRequestID
                     nextRequestID += 1
                     for phase in phases {
-                        let pts = prevT + Double(phase) * (t - prevT) + delay
+                        let pts = gridPrev + Double(phase) * interval + delay
                         queue.append(Slot(outputPTS: pts, isInterpolated: true, requestID: rid, frame: nil))
                     }
-                    let request = InterpolationRequest(previous: prev, current: packet,
+                    let request = InterpolationRequest(previous: prevUnique, current: packet,
                                                        phases: phases, outputs: outs)
                     pending = (request, rid)
                     pendingRequests.insert(rid)
@@ -133,18 +183,22 @@ public final class PresentationScheduler {
                 }
             }
             if !queuedInterp {
-                // 重复帧 / 切镜 / 输出缓冲不足：不跑插帧，但相位槽仍要占——
-                // 填上一帧保持输出节拍（60fps 出帧），否则呈现侧只能重复 tick，
+                // 切镜 / 输出缓冲不足 / 防积压跳过：不跑插帧，但相位槽仍要占——
+                // 填上一唯一帧保持输出节拍，否则呈现侧只能重复 tick，
                 // 出帧掉到源帧率附近（2027-01-01 HDR 图案实测出 37fps）。
                 for phase in phases {
-                    let pts = prevT + Double(phase) * (t - prevT) + delay
-                    queue.append(Slot(outputPTS: pts, isInterpolated: false, requestID: 0, frame: prev))
+                    let pts = gridPrev + Double(phase) * interval + delay
+                    queue.append(Slot(outputPTS: pts, isInterpolated: false, requestID: 0, frame: prevUnique))
                 }
             }
-            queue.append(Slot(outputPTS: t + delay, isInterpolated: false, requestID: 0, frame: packet))
+            queue.append(Slot(outputPTS: gridNext + delay, isInterpolated: false, requestID: 0, frame: packet))
         } else {
-            // 第一帧：不做延迟，立即呈现
+            // 第一帧：不做延迟，立即呈现；同时锚定理想网格。
             queue.append(Slot(outputPTS: t, isInterpolated: false, requestID: 0, frame: packet))
+            rateEstimator.feed(hostTime: t, isDuplicate: false)
+            lastUniqueFrame = packet
+            lastUniqueTime = t
+            gridTime = t
         }
         lastFrame = packet
         trimLocked()
@@ -153,10 +207,11 @@ public final class PresentationScheduler {
             let sorted = interpSamples.sorted()
             let p50 = sorted.isEmpty ? 0 : sorted[sorted.count / 2]
             let p99 = sorted.isEmpty ? 0 : sorted[min(sorted.count - 1, Int(Double(sorted.count) * 0.99))]
-            perfLine = String(format: "FlowLight perf sched submitted %llu presented %llu interp %llu dup %llu cut %llu dropped %llu skipped %llu repeated %llu queued %d madAvg %.2f interpP50 %.1fms interpP99 %.1fms",
+            perfLine = String(format: "FlowLight perf sched submitted %llu presented %llu interp %llu dup %llu cut %llu dropped %llu skipped %llu repeated %llu queued %d madAvg %.2f interpP50 %.1fms interpP99 %.1fms srcDetected %.3f planSrc %.3f target %.1f",
                               stats.submitted, stats.presented, stats.interpolated,
                               stats.duplicates, stats.sceneCuts, stats.droppedLate, stats.skippedBacklog,
-                              stats.repeated, queue.count, perfMadSum / Double(perfMadCount), p50, p99)
+                              stats.repeated, queue.count, perfMadSum / Double(perfMadCount), p50, p99,
+                              stats.detectedSourceFPS, plan.sourceFPS, plan.targetFPS)
             perfMadSum = 0; perfMadCount = 0
         }
         lock.unlock()

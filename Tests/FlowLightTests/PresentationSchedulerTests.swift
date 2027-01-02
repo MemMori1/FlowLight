@@ -7,6 +7,7 @@ private final class FakeBackend: InterpolationBackend {
     let id: BackendID = .llfi
     var displayName: String { "Fake" }
     var submitCount = 0
+    var lastPreviousID: UInt64 = 0
     var holdCompletion = false
     private var pending: [(InterpolationRequest, (Result<InterpolationResult, FLError>) -> Void)] = []
 
@@ -20,6 +21,7 @@ private final class FakeBackend: InterpolationBackend {
     func submit(_ request: InterpolationRequest,
                 completion: @escaping (Result<InterpolationResult, FLError>) -> Void) {
         submitCount += 1
+        lastPreviousID = request.previous.id
         if holdCompletion { pending.append((request, completion)); return }
         finish(request, completion)
     }
@@ -118,7 +120,9 @@ final class PresentationSchedulerTests: XCTestCase {
     }
 
     func testDuplicateFrameKeepsOutputCadence() {
-        // 重复帧不跑插帧，但相位槽要填上一帧，出帧节拍保持 60fps
+        // 重复帧不占时间轴（2027-01-02 节拍修复）：24fps 内容以 30Hz 投递时
+        // 重复对排槽会多出假步进。重复帧直接忽略，下一唯一帧与上一唯一帧成对，
+        // 相位槽落在理想网格上，节拍由唯一帧决定。
         let plan = makePlan(30, 60)
         let backend = FakeBackend()
         let sched = PresentationScheduler(plan: plan, backend: backend)
@@ -127,15 +131,13 @@ final class PresentationSchedulerTests: XCTestCase {
         _ = sched.nextFrame(forTarget: 0)
         sched.submit(FakeBackend.makeFrame(id: 2, hostSeconds: 1.0 / 30.0, luma: 40))
         XCTAssertEqual(backend.submitCount, 0)
+        XCTAssertEqual(sched.snapshot().duplicates, 1)
+        XCTAssertEqual(sched.snapshot().queued, 0)   // 重复帧不排槽
 
-        // 相位槽 0.05 应呈现上一帧（不是 repeated tick），源帧槽 0.0667 呈现新帧
-        let phase = sched.nextFrame(forTarget: 0.050)
-        XCTAssertEqual(phase?.id, 1)
-        let src = sched.nextFrame(forTarget: 1.0 / 15.0)
-        XCTAssertEqual(src?.id, 2)
-        let st = sched.snapshot()
-        XCTAssertEqual(st.presented, 3)
-        XCTAssertEqual(st.repeated, 0)
+        // 下一唯一帧与 id1 成对插帧（不是与重复帧 id2）
+        sched.submit(FakeBackend.makeFrame(id: 3, hostSeconds: 2.0 / 30.0, luma: 48))
+        XCTAssertEqual(backend.submitCount, 1)
+        XCTAssertEqual(backend.lastPreviousID, 1)
     }
 
     func testSceneCutSkipsInterpolation() {

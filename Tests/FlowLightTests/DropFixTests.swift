@@ -13,10 +13,10 @@ final class DropFixTests: XCTestCase {
         // 3× 同理封顶 2×
         let q = FrameRatePlanner.forcedCapped(sourceFPS: 60, displayHz: 160, multiplier: 3)
         XCTAssertEqual(q.integerMultiplier, 2)
-        // 2× 不封顶、无 note
+        // 2× 不封顶；120fps@160Hz 不整除 → 节拍提示（非封顶 note）
         let r = FrameRatePlanner.forcedCapped(sourceFPS: 60, displayHz: 160, multiplier: 2)
         XCTAssertEqual(r.integerMultiplier, 2)
-        XCTAssertNil(r.note)
+        XCTAssertTrue(r.note?.contains("节拍") ?? false)
     }
 
     func testForcedCappedByDisplayHz() {
@@ -24,10 +24,10 @@ final class DropFixTests: XCTestCase {
         let p = FrameRatePlanner.forcedCapped(sourceFPS: 30, displayHz: 60, multiplier: 4)
         XCTAssertEqual(p.integerMultiplier, 2)
         XCTAssertEqual(p.targetFPS, 60, accuracy: 0.01)
-        // 160Hz 屏 30fps 4× 目标 120 不封顶
+        // 160Hz 屏 30fps 4× 目标 120 不封顶，但不整除 160 → 节拍提示
         let q = FrameRatePlanner.forcedCapped(sourceFPS: 30, displayHz: 160, multiplier: 4)
         XCTAssertEqual(q.integerMultiplier, 4)
-        XCTAssertNil(q.note)
+        XCTAssertTrue(q.note?.contains("节拍") ?? false)
     }
 
     func testForcedDegradeLadder() {
