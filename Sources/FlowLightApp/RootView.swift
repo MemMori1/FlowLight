@@ -233,6 +233,7 @@ struct RootView: View {
                 .accessibilityLabel("插帧引擎")
                 groupDivider
                 fpsButton
+                volumeControl
                 recordButton
                 iconButton(symbol: model.isFullscreen
                                ? "arrow.down.right.and.arrow.up.left"
@@ -311,6 +312,45 @@ struct RootView: View {
         .buttonStyle(.plain)
         .help("出帧帧率 · 点击展开读数（⌘I）")
         .accessibilityLabel("出帧 \(Int(model.stats.outFPS.rounded())) fps，展开读数")
+    }
+
+    // ③ 音量：底部条单独控制（喇叭静音 + 滑杆，与设置页源音量同一绑定）
+    private var volumeBinding: Binding<Double> {
+        Binding(
+            get: { model.sourceMuted ? 0 : model.sourceVolume },
+            set: { value in
+                model.sourceVolume = value
+                if value > 0 { model.sourceMuted = false }
+            }
+        )
+    }
+    private var volumeSymbol: String {
+        if model.sourceMuted || model.sourceVolume <= 0 { return "speaker.slash.fill" }
+        if model.sourceVolume < 0.5 { return "speaker.wave.1.fill" }
+        return "speaker.wave.2.fill"
+    }
+    private var volumeControl: some View {
+        HStack(spacing: FL.Space.xs) {
+            Button {
+                model.sourceMuted.toggle()
+            } label: {
+                Image(systemName: volumeSymbol)
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(model.sourceMuted ? FL.danger : FL.textSecondary)
+                    .frame(width: 32, height: FL.Metric.iconButton)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .help(model.sourceMuted ? "取消静音" : "静音")
+            .accessibilityLabel(model.sourceMuted ? "取消静音" : "静音")
+            Slider(value: volumeBinding, in: 0...1.5, step: 0.05)
+                .controlSize(.small)
+                .frame(width: 72)
+                .help("源音量 \(Int(((model.sourceMuted ? 0 : model.sourceVolume) * 100).rounded()))%（同时作用于监听和录制）")
+                .accessibilityLabel("源音量")
+                .accessibilityValue("\(Int(((model.sourceMuted ? 0 : model.sourceVolume) * 100).rounded()))%")
+        }
+        .frame(height: FL.Metric.controlHeight)
     }
 
     // ③ 唯一 prominent 动作：录制
