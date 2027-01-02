@@ -8,7 +8,7 @@ public struct InterpolationSettings: Codable, Sendable, Equatable {
     /// 插帧引擎：auto/opticalFlow = LLFI+MetalFlow 光流；rife = 神经插帧（仅 2× SDR）。
     public enum Engine: String, Codable, Sendable { case auto, opticalFlow, rife }
     /// 出帧方式：multiplier 按倍率（mode 决定）/ targetFPS 按特定帧率
-    /// （目标吸附显示器刷新率整除档，如 160Hz 下 160/80/53/40）。
+    /// （目标吸附显示器刷新率整除档，如 160Hz 下 160/80/40）。
     public enum OutputMode: String, Codable, Sendable { case multiplier, targetFPS }
 
     public var mode: Mode = .auto

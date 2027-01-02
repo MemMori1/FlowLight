@@ -45,7 +45,7 @@ final class PipelineCoordinator {
     /// 出帧方式：multiplier 按倍率（interpolationMode）/ targetFPS 按特定帧率。
     enum OutputMode: String { case multiplier, targetFPS }
     var outputMode: OutputMode = .multiplier
-    /// 特定帧率目标 fps，规划时吸附当前刷新率整除档（160→160/80/53/40…）。
+    /// 特定帧率目标 fps，规划时吸附当前刷新率整除档（160→160/80/40…）。
     var targetFPS: Double = 80
     // 降级阶梯（2027-01-02）：每升一级实际负载降一档——强制倍率降一档（4×→3×→2×→直通）、
     // 自适应降倍率/目标封顶、自动跳过 LLFI；3 级一律直通。旧版 1 级对强制/自适应 30fps 无效。

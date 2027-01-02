@@ -122,7 +122,7 @@ struct RootView: View {
         )
     }
 
-    /// 特定帧率档位：当前刷新率整除档（160Hz → 160/80/53/40/32/27）。
+    /// 特定帧率档位：当前刷新率整除档（160Hz → 160/80/40）。
     private var targetTiers: [Double] {
         FrameRatePlanner.targetTiers(displayHz: model.stats.displayHz)
     }

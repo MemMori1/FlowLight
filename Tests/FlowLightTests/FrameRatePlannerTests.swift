@@ -197,11 +197,7 @@ extension FrameRatePlannerTests {
 
     func testTargetTiers160() {
         let tiers = FrameRatePlanner.targetTiers(displayHz: 160)
-        XCTAssertEqual(tiers.count, 6)
-        XCTAssertEqual(tiers[0], 160, accuracy: 0.01)
-        XCTAssertEqual(tiers[1], 80, accuracy: 0.01)
-        XCTAssertEqual(tiers[2], 160.0 / 3, accuracy: 0.01)
-        XCTAssertEqual(tiers[3], 40, accuracy: 0.01)
+        XCTAssertEqual(tiers, [160, 80, 40])
         XCTAssertEqual(FrameRatePlanner.targetTiers(displayHz: 60), [60, 30])
         XCTAssertEqual(FrameRatePlanner.snappedTarget(80, displayHz: 144), 72, accuracy: 0.01)
     }
@@ -235,18 +231,18 @@ extension FrameRatePlannerTests {
 
     func testFixedTargetAtOrBelowSourcePassthrough() {
         XCTAssertTrue(FrameRatePlanner.fixedTarget(
-            sourceFPS: 60, displayHz: 160, targetFPS: 53.33).isPassthrough)
+            sourceFPS: 60, displayHz: 160, targetFPS: 40).isPassthrough)
         XCTAssertTrue(FrameRatePlanner.fixedTarget(
-            sourceFPS: 30, displayHz: 160, targetFPS: 26.67).isPassthrough)
+            sourceFPS: 45, displayHz: 160, targetFPS: 40).isPassthrough)
     }
 
     func testFixedTargetDegradeStepsDownTiers() {
         let p1 = FrameRatePlanner.fixedTarget(sourceFPS: 24, displayHz: 160,
                                               targetFPS: 80, degradeLevel: 1)
-        XCTAssertEqual(p1.targetFPS, 160.0 / 3, accuracy: 0.01)
+        XCTAssertEqual(p1.targetFPS, 40, accuracy: 0.01)
         XCTAssertTrue(p1.note?.contains("降级") ?? false)
         // 降到 ≤源直通
         XCTAssertTrue(FrameRatePlanner.fixedTarget(
-            sourceFPS: 30, displayHz: 160, targetFPS: 40, degradeLevel: 2).isPassthrough)
+            sourceFPS: 30, displayHz: 160, targetFPS: 40, degradeLevel: 1).isPassthrough)
     }
 }

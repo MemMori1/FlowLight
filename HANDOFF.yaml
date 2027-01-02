@@ -5,13 +5,13 @@
 #   - 已验证什么 → verified（带命令 + 数字 + 日期）
 #   - 进行中 / 下一步 → next
 #   - 已知问题 / 踩过的坑 → known_issues / pitfalls（后来者别再踩）
-# 更新时间：2027-01-02 19:40 (+08:00)（出帧方式 v0.16.0）
+# 更新时间：2027-01-02 20:04 (+08:00)（帧率档精简 v0.16.1）
 # ============================================================================
 
 meta:
   project: FlowLight（流光）— Mac 实时采集 · 插帧 · 超分 · 录制
-  updated_at: "2027-01-02T19:40:00+08:00"
-  updated_by: 缪 / Muse（01-02 全天迭代至 v0.16.0 出帧方式）
+  updated_at: "2027-01-02T20:04:00+08:00"
+  updated_by: 缪 / Muse（01-02 全天迭代至 v0.16.1 帧率档精简）
   workspace: /Volumes/其它/streaming
   code_root: /Volumes/其它/streaming/FlowLight
   docs:
@@ -31,7 +31,7 @@ meta:
 howto:
   env: "export CLANG_MODULE_CACHE_PATH=/tmp/mc SWIFT_MODULECACHE_PATH=/tmp/sc"
   build: "cd FlowLight && swift build --disable-sandbox --scratch-path /tmp/fl-build"
-  test: "swift test --disable-sandbox --scratch-path /tmp/fl-build   # 166 tests（v0.16.0）"
+  test: "swift test --disable-sandbox --scratch-path /tmp/fl-build   # 166 tests（v0.16.1）"
   run_app: "/tmp/fl-build/debug/FlowLight   # 或 swift run FlowLight"
   bench: "/tmp/fl-build/debug/flowlight-bench <cmd>"
   bench_cmds:
@@ -405,13 +405,19 @@ changelog:
     summary: "出帧方式 v0.16.0：按倍率 / 按特定帧率"
     items:
       - "用户问补帧是否该与屏幕帧率对齐（72@160节拍不均、160锁80最整），要求一个按倍率、一个按特定帧率"
-      - "FrameRatePlanner.targetTiers/snappedTarget/fixedTarget：目标只选刷新率整除档(160→160/80/53.3/40/32/26.7，144→144/72/48…，60→60/30)，换屏自动吸附最近档；倍率=目标/源有理倍率走MetalFlow，恰整数倍可走LLFI/RIFE；倍率封顶4x(24→160实际96并note说明)；目标≤源直通；看门狗降级逐档降目标"
+      - "FrameRatePlanner.targetTiers/snappedTarget/fixedTarget：目标只选刷新率整除档(160→160/80/40，144→144/72/36，60→60/30；v0.16.1 起只留÷1/÷2/÷4)，换屏自动吸附最近档；倍率=目标/源有理倍率走MetalFlow，恰整数倍可走LLFI/RIFE；倍率封顶4x(24→160实际96并note说明)；目标≤源直通；看门狗降级逐档降目标"
       - "UI：底部控制条加倍率|帧率切换，帧率模式分段换整除档目标；设置插帧页出帧方式分段+目标picker(80fps=160Hz÷2)；RIFE在帧率模式不强切2x(恰2x才生效其余回退光流)；直通热键仍优先"
       - "持久化：InterpolationSettings.outputMode/targetFPS + SourceProfile同字段随源保存套用，旧JSON默认multiplier/80；冒烟FL_OUTPUT/FL_TARGET不落盘"
       - "验证：166 tests全过；稳定签名v0.16.0 build39装/Applications单实例preflight=true；diagnostics.log定帧80真跑Infuse。未验证：底部条加宽后观感/拥挤、定帧80全屏卡顿字幕观感待用户看"
 
+  - date: "2027-01-02"
+    summary: "帧率档精简 v0.16.1：去掉53/32/27低档"
+    items:
+      - "用户定：特定帧率档不要53/32/27，只留160/80/40。targetTiers 改只取刷新率÷1/÷2/÷4（144→144/72/36，120→120/60/30，60→60/30），吸附/降级逐档随之（160→80→40→直通）；旧存档目标53等会自动吸附最近档"
+      - "验证：166 tests全过（档位/直通/降级用例同步）；稳定签名v0.16.1 build40装/Applications单实例pid95675 preflight=true无弹窗，定帧80正常跑。未验证：底部帧率分段只剩三档观感待用户看；重启后源回测试图案需重选Infuse"
+
 next:
-  - { id: 1, prio: P1, item: "用户复验 v0.16.0：底部倍率|帧率切换与整除档观感+定帧80全屏卡顿/字幕/崩溃；出问题读diagnostics.log与DiagnosticReports最新ips" }
+  - { id: 1, prio: P1, item: "用户复验 v0.16.1：帧率档只剩160/80/40观感+定帧80全屏卡顿/字幕/崩溃；出问题读diagnostics.log与DiagnosticReports最新ips" }
   - { id: 2, prio: P1, item: "无纹理纯色物体的遮挡（光流固有短板）：确认接受，或加静态物体兜底" }
   - { id: 3, prio: P1, item: "soak 8h（现在 40 分钟已验证内存持平）" }
   - { id: 4, prio: P2, item: "P5 收尾：Developer ID 签名 + notarytool 公证（需证书）、DMG、兼容矩阵（M1–M4 / macOS 26.x）、Beta" }
@@ -422,5 +428,5 @@ files_hint:
   kit: "Sources/FlowLightKit/{Core,Scheduling,Capability,Capture,Interpolation,Upscaling,Audio,Recording,Settings,Diagnostics}"
   app: "Sources/FlowLightApp/{AppDelegate,AppModel,RootView,MetalPreviewView,PipelineCoordinator,HUDView,ShaderSource,main}"
   bench: "Sources/FlowLightBench/main.swift"
-  tests: "Tests/FlowLightTests（166，v0.16.0）"
+  tests: "Tests/FlowLightTests（166，v0.16.1）"
   docs_scripts: ".build/md2docx.py（md → docx 排版脚本，用 --scratch 方式跑 python）"
