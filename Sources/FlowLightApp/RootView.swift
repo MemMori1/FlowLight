@@ -19,6 +19,7 @@ struct RootView: View {
     @State private var chromeVisible = true
     @State private var showControl = false
     @State private var showSourceSwitcher = false
+    @State private var showVolume = false
     @State private var hideWork: DispatchWorkItem?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -65,6 +66,7 @@ struct RootView: View {
         .onChange(of: chromeVisible) { _, v in model.chromeVisible = v }
         .onChange(of: showControl) { _, _ in wakeChrome() }
         .onChange(of: showSourceSwitcher) { _, _ in wakeChrome() }
+        .onChange(of: showVolume) { _, _ in wakeChrome() }
         .onChange(of: model.showHUD) { _, _ in wakeChrome() }
         // 快捷键（隐藏按钮承载，菜单快捷键仍在 AppDelegate）
         .background {
@@ -78,7 +80,8 @@ struct RootView: View {
                 Button("") { model.onScreenshot?() }
                     .keyboardShortcut("s", modifiers: [.command, .shift])
                 Button("") {
-                    if showSourceSwitcher { showSourceSwitcher = false }
+                    if showVolume { showVolume = false }
+                    else if showSourceSwitcher { showSourceSwitcher = false }
                     else if showControl { showControl = false }
                     else if model.isFullscreen { model.onToggleFullscreen?() }
                 }
@@ -104,7 +107,7 @@ struct RootView: View {
 
     private func scheduleHide() {
         hideWork?.cancel()
-        guard !showControl, !showSourceSwitcher else { return }
+        guard !showControl, !showSourceSwitcher, !showVolume else { return }
         let work = DispatchWorkItem {
             withAnimation(chromeAnim) { chromeVisible = false }
             NSCursor.setHiddenUntilMouseMoves(true)
@@ -314,7 +317,8 @@ struct RootView: View {
         .accessibilityLabel("出帧 \(Int(model.stats.outFPS.rounded())) fps，展开读数")
     }
 
-    // ③ 音量：底部条单独控制（喇叭静音 + 滑杆，与设置页源音量同一绑定）
+    // ③ 音量：底部条只留一个喇叭圆钮（与全屏/控制同规格），点开向上弹
+    // 紧凑 popover 调滑杆——常驻滑杆把 bar 撑宽且与分段控件抢视觉（用户反馈丑）。
     private var volumeBinding: Binding<Double> {
         Binding(
             get: { model.sourceMuted ? 0 : model.sourceVolume },
@@ -324,33 +328,62 @@ struct RootView: View {
             }
         )
     }
+    private var volumePercent: Int {
+        Int(((model.sourceMuted ? 0 : model.sourceVolume) * 100).rounded())
+    }
     private var volumeSymbol: String {
         if model.sourceMuted || model.sourceVolume <= 0 { return "speaker.slash.fill" }
         if model.sourceVolume < 0.5 { return "speaker.wave.1.fill" }
         return "speaker.wave.2.fill"
     }
     private var volumeControl: some View {
-        HStack(spacing: FL.Space.xs) {
+        Button {
+            showVolume.toggle()
+        } label: {
+            Image(systemName: volumeSymbol)
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(showVolume ? FL.textPrimary : FL.textSecondary)
+                .frame(width: FL.Metric.iconButton, height: FL.Metric.iconButton)
+                .background(showVolume ? FL.surfaceHover : Color.clear, in: Circle())
+                .contentShape(Circle())
+                .contentTransition(.symbolEffect(.replace))
+        }
+        .buttonStyle(.plain)
+        .help("音量 \(volumePercent)%（点击调节）")
+        .accessibilityLabel("音量")
+        .accessibilityValue("\(volumePercent)%")
+        .popover(isPresented: $showVolume, arrowEdge: .bottom) {
+            volumePopover
+        }
+    }
+
+    private var volumePopover: some View {
+        HStack(spacing: FL.Space.md) {
             Button {
                 model.sourceMuted.toggle()
             } label: {
                 Image(systemName: volumeSymbol)
-                    .font(.system(size: 15, weight: .medium))
+                    .font(.system(size: 14, weight: .medium))
                     .foregroundStyle(model.sourceMuted ? FL.danger : FL.textSecondary)
-                    .frame(width: 32, height: FL.Metric.iconButton)
+                    .frame(width: 28, height: 28)
                     .contentShape(Circle())
+                    .contentTransition(.symbolEffect(.replace))
             }
             .buttonStyle(.plain)
             .help(model.sourceMuted ? "取消静音" : "静音")
             .accessibilityLabel(model.sourceMuted ? "取消静音" : "静音")
             Slider(value: volumeBinding, in: 0...1.5, step: 0.05)
                 .controlSize(.small)
-                .frame(width: 72)
-                .help("源音量 \(Int(((model.sourceMuted ? 0 : model.sourceVolume) * 100).rounded()))%（同时作用于监听和录制）")
                 .accessibilityLabel("源音量")
-                .accessibilityValue("\(Int(((model.sourceMuted ? 0 : model.sourceVolume) * 100).rounded()))%")
+                .accessibilityValue("\(volumePercent)%")
+            Text("\(volumePercent)%")
+                .font(FL.Font.captionMedium.monospacedDigit())
+                .foregroundStyle(FL.textSecondary)
+                .frame(width: 38, alignment: .trailing)
         }
-        .frame(height: FL.Metric.controlHeight)
+        .padding(.horizontal, FL.Space.lg)
+        .padding(.vertical, FL.Space.md)
+        .frame(width: 248)
     }
 
     // ③ 唯一 prominent 动作：录制

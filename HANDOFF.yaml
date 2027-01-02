@@ -5,13 +5,13 @@
 #   - 已验证什么 → verified（带命令 + 数字 + 日期）
 #   - 进行中 / 下一步 → next
 #   - 已知问题 / 踩过的坑 → known_issues / pitfalls（后来者别再踩）
-# 更新时间：2027-01-02 22:00 (+08:00)（底部条音量控制 v0.16.4）
+# 更新时间：2027-01-02 22:04 (+08:00)（音量改喇叭 popover v0.16.5）
 # ============================================================================
 
 meta:
   project: FlowLight（流光）— Mac 实时采集 · 插帧 · 超分 · 录制
-  updated_at: "2027-01-02T22:00:00+08:00"
-  updated_by: 缪 / Muse（01-02 全天迭代至 v0.16.4 底部条音量控制）
+  updated_at: "2027-01-02T22:04:00+08:00"
+  updated_by: 缪 / Muse（01-02 全天迭代至 v0.16.5 音量喇叭 popover）
   workspace: /Volumes/其它/streaming
   code_root: /Volumes/其它/streaming/FlowLight
   docs:
@@ -31,7 +31,7 @@ meta:
 howto:
   env: "export CLANG_MODULE_CACHE_PATH=/tmp/mc SWIFT_MODULECACHE_PATH=/tmp/sc"
   build: "cd FlowLight && swift build --disable-sandbox --scratch-path /tmp/fl-build"
-  test: "swift test --disable-sandbox --scratch-path /tmp/fl-build   # 167 tests（v0.16.4）"
+  test: "swift test --disable-sandbox --scratch-path /tmp/fl-build   # 167 tests（v0.16.5）"
   run_app: "/tmp/fl-build/debug/FlowLight   # 或 swift run FlowLight"
   bench: "/tmp/fl-build/debug/flowlight-bench <cmd>"
   bench_cmds:
@@ -437,8 +437,15 @@ changelog:
       - "AppModel.sourceMuted 不落盘：audioMix 有效音量=muted?0:sourceVolume，取消静音恢复原音量；拖滑杆>0自动取消静音。备份 Sources.bak-volume-20270102-2158"
       - "验证：swift build过(仅既有警告)、167 tests全过；稳定签名v0.16.4 build43装/Applications单实例pid10222权限正常无弹窗，启动自动恢复Infuse窗口源定帧80。未验证：底部条加宽观感/滑杆手感待用户本地看"
 
+  - date: "2027-01-02"
+    summary: "音量重做 v0.16.5：底部只留喇叭圆钮，点开 popover 滑杆"
+    items:
+      - "用户反馈 v0.16.4 常驻滑杆好丑。按 hig42：底部条只留与全屏/控制同规格(40pt)喇叭圆钮，图标随音量变(slash/wave1/wave2)、打开时高亮底，help/无障碍带百分比；点开向上弹紧凑 popover(248pt)：静音钮+滑杆(0-150% step0.05)+等宽百分比，与设置页源音量同一绑定、sourceMuted 行为不变(不落盘/拖>0自动取消静音)"
+      - "popover 打开期间 chrome 不自动隐藏(showVolume 纳入 scheduleHide 守卫+onChange wake)，Esc 先关音量 popover。备份 Sources.bak-volumepop-20270102-2202"
+      - "验证：swift build过(仅既有警告)、167 tests全过；稳定签名v0.16.5 build44装/Applications单实例pid10891权限正常无弹窗，启动自动恢复Infuse定帧80。未验证：喇叭钮/popover观感待用户本地看(远程截不了图)"
+
 next:
-  - { id: 1, prio: P1, item: "用户复验 v0.16.4：底部条音量滑杆/静音手感与加宽观感、自动恢复上次源(已实证Infuse)、空状态引导、控制popover快捷；定帧80全屏卡顿/字幕/崩溃出问题读diagnostics.log与DiagnosticReports最新ips" }
+  - { id: 1, prio: P1, item: "用户复验 v0.16.5：喇叭钮+音量popover观感、自动恢复上次源(已实证Infuse)、空状态引导、控制popover快捷；定帧80全屏卡顿/字幕/崩溃出问题读diagnostics.log与DiagnosticReports最新ips" }
   - { id: 2, prio: P1, item: "无纹理纯色物体的遮挡（光流固有短板）：确认接受，或加静态物体兜底" }
   - { id: 3, prio: P1, item: "soak 8h（现在 40 分钟已验证内存持平）" }
   - { id: 4, prio: P2, item: "P5 收尾：Developer ID 签名 + notarytool 公证（需证书）、DMG、兼容矩阵（M1–M4 / macOS 26.x）、Beta" }
@@ -449,5 +456,5 @@ files_hint:
   kit: "Sources/FlowLightKit/{Core,Scheduling,Capability,Capture,Interpolation,Upscaling,Audio,Recording,Settings,Diagnostics}"
   app: "Sources/FlowLightApp/{AppDelegate,AppModel,RootView,MetalPreviewView,PipelineCoordinator,HUDView,ShaderSource,main}"
   bench: "Sources/FlowLightBench/main.swift"
-  tests: "Tests/FlowLightTests（167，v0.16.4）"
+  tests: "Tests/FlowLightTests（167，v0.16.5）"
   docs_scripts: ".build/md2docx.py（md → docx 排版脚本，用 --scratch 方式跑 python）"
