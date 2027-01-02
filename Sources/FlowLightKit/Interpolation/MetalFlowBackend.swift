@@ -34,6 +34,19 @@ public final class MetalFlowBackend: InterpolationBackend {
     private var flowH = 0
     private var flowInputW = 0
     private var flowInputH = 0
+    // warp 输出尺寸：源超过 2560×1440 时封顶（窗口/屏幕源常是 3200×1800~4K，
+    // 全分辨率 warp 3 相位 ~19ms + 光流 13ms 必然超 33ms 预算持续丢帧）。
+    // warp 着色器按归一化 uv 采样源、scale=输出/flow，天然支持输出≠源尺寸；
+    // 预览按 drawable fit 放大。代价：插帧帧比源帧略软（源帧仍原生分辨率）。
+    private var outW = 0
+    private var outH = 0
+    public static func cappedOutputSize(width: Int, height: Int,
+                                        maxWidth: Int = 2560, maxHeight: Int = 1440) -> (Int, Int) {
+        guard width > maxWidth || height > maxHeight else { return (width, height) }
+        let s = min(Double(maxWidth) / Double(width), Double(maxHeight) / Double(height))
+        return (max(2, Int((Double(width) * s).rounded()) & ~1),
+                max(2, Int((Double(height) * s).rounded()) & ~1))
+    }
     private var rgbaPool: CVPixelBufferPool?
     // 上一帧的 RGBAh 转换缓存：顺序提交时 prev 就是上次的 cur，省一次全幅转换
     private let cacheLock = NSLock()
@@ -117,8 +130,13 @@ public final class MetalFlowBackend: InterpolationBackend {
         flowProcessor = p
         flowDestAttrs = attrs
         rgbaPool = Self.makePool(pixelFormat: kCVPixelFormatType_64RGBAHalf, width: flowInputW, height: flowInputH)
+        (outW, outH) = Self.cappedOutputSize(width: cfg.width, height: cfg.height)
+        if outW != cfg.width || outH != cfg.height {
+            NSLog("FlowLight: MetalFlow warp 输出封顶 %dx%d → %dx%d（大源预算保护）",
+                  cfg.width, cfg.height, outW, outH)
+        }
         outPool = Self.makePool(pixelFormat: is10Bit ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_32BGRA,
-                                width: cfg.width, height: cfg.height)
+                                width: outW, height: outH)
 
         device = dev
         queue = q
@@ -265,9 +283,9 @@ public final class MetalFlowBackend: InterpolationBackend {
                     self.perfWarpMs += (MonotonicClock.now() - tWarp) * 1000
                     if self.perfCount >= 30 {
                         let n = Double(self.perfCount)
-                        NSLog("FlowLight perf MetalFlow avg convert %.1fms flow %.1fms warp %.1fms (flowIn %dx%d)",
+                        NSLog("FlowLight perf MetalFlow avg convert %.1fms flow %.1fms warp %.1fms (flowIn %dx%d out %dx%d)",
                               self.perfConvertMs / n, self.perfFlowMs / n, self.perfWarpMs / n,
-                              self.flowInputW, self.flowInputH)
+                              self.flowInputW, self.flowInputH, self.outW, self.outH)
                         self.perfCount = 0; self.perfConvertMs = 0; self.perfFlowMs = 0; self.perfWarpMs = 0
                     }
                     self.cacheLock.unlock()
@@ -302,8 +320,9 @@ public final class MetalFlowBackend: InterpolationBackend {
             completion(.failure(.backendFailed(.metalFlow, -8, "texture nil"))); return
         }
 
-        let scaleX = Float(config.width) / Float(max(1, flowW))
-        let scaleY = Float(config.height) / Float(max(1, flowH))
+        // flow 位移换算到输出像素（输出封顶时小于源像素位移）
+        let scaleX = Float(outW) / Float(max(1, flowW))
+        let scaleY = Float(outH) / Float(max(1, flowH))
 
         if is10Bit { warp10(request: request, fwd: fwd, bwd: bwd, prev: prev, cur: cur, fwdT: fwdT, bwdT: bwdT,
                             scaleX: scaleX, scaleY: scaleY, queue: queue, device: device, completion: completion); return }
@@ -339,7 +358,7 @@ public final class MetalFlowBackend: InterpolationBackend {
             bwdUse = bwdRef
         }
         for (i, phase) in request.phases.enumerated() {
-            guard let outTex = outputTexture(request.outputs[i], width: config.width, height: config.height, device: device),
+            guard let outTex = outputTexture(request.outputs[i], width: outW, height: outH, device: device),
                   let enc = cb.makeComputeCommandEncoder() else { continue }
             enc.setComputePipelineState(warpPipeline)
             enc.setTexture(prev.y, index: 0)
@@ -357,7 +376,7 @@ public final class MetalFlowBackend: InterpolationBackend {
             enc.setBytes(&sg, length: 4, index: 3)
             enc.setBytes(&mf, length: 4, index: 4)
             enc.setBytes(&cm, length: 4, index: 5)
-            enc.dispatchThreads(MTLSize(width: config.width, height: config.height, depth: 1),
+            enc.dispatchThreads(MTLSize(width: outW, height: outH, depth: 1),
                                 threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
             enc.endEncoding()
             _ = i
@@ -365,7 +384,7 @@ public final class MetalFlowBackend: InterpolationBackend {
         cb.commit()
         cb.waitUntilCompleted()
 
-        let outFormat = VideoFormat(width: config.width, height: config.height,
+        let outFormat = VideoFormat(width: outW, height: outH,
                                     nominalFPS: request.current.format.nominalFPS,
                                     pixelFormat: .bgra8, color: request.current.format.color)
         let delta = CMTimeSubtract(request.current.pts, request.previous.pts)
@@ -429,7 +448,7 @@ public final class MetalFlowBackend: InterpolationBackend {
             completion(.failure(.backendFailed(.metalFlow, -12, "cb nil"))); return
         }
         for (i, phase) in request.phases.enumerated() {
-            guard let outTex = request.outputs[i].iosurfaceTextures(width: config.width, height: config.height, device: device),
+            guard let outTex = request.outputs[i].iosurfaceTextures(width: outW, height: outH, device: device),
                   let enc = cb.makeComputeCommandEncoder() else { continue }
             enc.setComputePipelineState(warp10Pipeline)
             enc.setTexture(prev.y, index: 0)
@@ -448,14 +467,14 @@ public final class MetalFlowBackend: InterpolationBackend {
             enc.setBytes(&sg, length: 4, index: 3)
             enc.setBytes(&mf, length: 4, index: 4)
             enc.setBytes(&cm, length: 4, index: 5)
-            enc.dispatchThreads(MTLSize(width: config.width / 2, height: config.height / 2, depth: 1),
+            enc.dispatchThreads(MTLSize(width: outW / 2, height: outH / 2, depth: 1),
                                 threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 1))
             enc.endEncoding()
             _ = i
         }
         cb.commit()
         cb.waitUntilCompleted()
-        let outFormat = VideoFormat(width: config.width, height: config.height,
+        let outFormat = VideoFormat(width: outW, height: outH,
                                     nominalFPS: request.current.format.nominalFPS,
                                     pixelFormat: .p010, color: request.current.format.color)
         let delta = CMTimeSubtract(request.current.pts, request.previous.pts)

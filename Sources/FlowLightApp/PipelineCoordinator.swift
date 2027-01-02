@@ -33,10 +33,15 @@ final class PipelineCoordinator {
     // FR-05 插帧模式；FR-06 降级
     enum InterpolationMode: String { case auto, adaptive, off, x2, x3, x4 }
     var interpolationMode: InterpolationMode = .auto
-    private var degradeLevel = 0          // 0 正常 → 1 跳过 LLFI → 2 直通
+    // 降级阶梯（2027-01-02）：每升一级实际负载降一档——强制倍率降一档（4×→3×→2×→直通）、
+    // 自适应降倍率/目标封顶、自动跳过 LLFI；3 级一律直通。旧版 1 级对强制/自适应 30fps 无效。
+    private var degradeLevel = 0
     private var lastDroppedLate: UInt64 = 0
+    private var lastSkippedBacklog: UInt64 = 0
     private var watchdogRestart = false      // 本次重启是看门狗触发的（不要重置 degradeLevel）
     private var lastDegradeAt: Double = 0
+    private var watchdogGate = WatchdogGate()
+    private var currentPlanPassthrough = true
     private var restartAction: (() -> Void)?
 
     // FR-14 设备档案 / 插帧参数；FR-21 录制源
@@ -202,14 +207,25 @@ final class PipelineCoordinator {
             plan = p
         case .adaptive:
             // 目标 = min(刷新率, 源×4)；源 ≥59fps planner 内封顶 120fps。
-            // 看门狗降级一级时再封顶 120fps（目标/相位数降一档），二级直通，均不黑屏。
-            plan = FrameRatePlanner.adaptive(sourceFPS: format.nominalFPS, displayHz: displayHz,
-                                             maxTargetFPS: degradeLevel >= 1 ? 120 : nil)
+            // 降级阶梯：1 级倍率上限 3×+封顶 120，2 级倍率上限 2×+封顶 90，3 级直通，均不黑屏。
+            // （旧版 1 级只封顶 120，30fps 源目标本来就是 120，降级等于没降。）
+            if degradeLevel >= 3 {
+                plan = FrameRatePlanner.forced(sourceFPS: format.nominalFPS, displayHz: displayHz, multiplier: 1)
+            } else {
+                plan = FrameRatePlanner.adaptive(
+                    sourceFPS: format.nominalFPS, displayHz: displayHz,
+                    maxMultiplier: degradeLevel == 0 ? 4 : (degradeLevel == 1 ? 3 : 2),
+                    maxTargetFPS: degradeLevel == 0 ? nil : (degradeLevel == 1 ? 120 : 90))
+            }
         case .off: plan = FrameRatePlanner.forced(sourceFPS: format.nominalFPS, displayHz: displayHz, multiplier: 1)
-        case .x2: plan = FrameRatePlanner.forced(sourceFPS: format.nominalFPS, displayHz: displayHz, multiplier: 2)
-        case .x3: plan = FrameRatePlanner.forced(sourceFPS: format.nominalFPS, displayHz: displayHz, multiplier: 3)
-        case .x4: plan = FrameRatePlanner.forced(sourceFPS: format.nominalFPS, displayHz: displayHz, multiplier: 4)
+        case .x2, .x3, .x4:
+            // 强制倍率走预算封顶版：目标不超过刷新率、60fps 源封顶 120fps，
+            // 降级每升一级倍率降一档（见 FrameRatePlanner.forcedCapped）。
+            let m = interpolationMode == .x2 ? 2 : (interpolationMode == .x3 ? 3 : 4)
+            plan = FrameRatePlanner.forcedCapped(sourceFPS: format.nominalFPS, displayHz: displayHz,
+                                                 multiplier: m, degradeLevel: degradeLevel)
         }
+        currentPlanPassthrough = plan.isPassthrough
         // 顶栏/HUD 标明实际倍率与目标帧率（自适应带前缀，降级后在下方追加标记）
         let baseLabel = plan.isPassthrough ? "直通"
             : String(format: "%.2f× → %d fps", plan.ratio, Int(plan.targetFPS.rounded()))
@@ -219,13 +235,20 @@ final class PipelineCoordinator {
         let backend = makeBackend(format: format, plan: plan)
         let prepMs = (MonotonicClock.now() - tPrep) * 1000
         if prepMs > 50 { NSLog("FlowLight: backend prepare %.0f ms（%@）", prepMs, modeLabel) }
-        if modeLabel.hasPrefix("直通") { planLabel = "直通" }
-        else if degradeLevel >= 1, interpolationMode == .adaptive { planLabel += "（降级）" }
+        if modeLabel.hasPrefix("直通") { planLabel = degradeLevel > 0 ? "直通（降级）" : "直通" }
+        else if let note = plan.note, interpolationMode != .auto {
+            // 封顶/降级原因写进标签（如「4.00× → 120 fps」被封顶时实际倍率已在前面，
+            // 这里补一句为什么），避免用户以为选的倍率没生效又不知道原因。
+            if note.contains("降级") || note.contains("封顶") { planLabel += "（\(note)）" }
+            else if degradeLevel >= 1 { planLabel += "（降级）" }
+        }
+        else if degradeLevel >= 1 { planLabel += "（降级）" }
         let sched = PresentationScheduler(plan: plan, backend: backend)
         scheduler = sched
         startTime = MonotonicClock.now()
         currentFormat = format
         lastDroppedLate = 0
+        lastSkippedBacklog = 0
         planDelayMs = sched.delay * 1000
 
         noticeLabel = nil
@@ -263,7 +286,7 @@ final class PipelineCoordinator {
     }
 
     private func makeBackend(format: VideoFormat, plan: RatePlan) -> InterpolationBackend {
-        if degradeLevel >= 2 {
+        if degradeLevel >= 3 {
             modeLabel = "直通（降级）"
             return PassthroughBackend()
         }
@@ -327,22 +350,26 @@ final class PipelineCoordinator {
 
     // MARK: - 看门狗（FR-06）
 
-    /// 由 UI 定时器每秒调用：迟到丢帧突增 → 降级一级并重启管线。
+    /// 由 UI 定时器每秒调用：迟到丢帧持续超阈值 → 降级一级并重启管线。
+    /// 判定走 WatchdogGate：启动宽限 10 秒 + 连续 2 秒超阈值 + 冷却 10 秒
+    /// （冷启动迟到拖到第 7–8 秒曾让每次启动都误降级重启一次，重启本身就是停顿）。
+    /// 已直通或已到最高级不再降（降无可降，重启只会添停顿）。
     func watchdogTick() {
         guard let s = scheduler?.snapshot() else { return }
-        // 启动后 6 秒内不判降级：VT/Metal 冷启动的迟到不算数（冒烟实测第 5 秒仍有启动丢帧）。
+        let now = MonotonicClock.now()
+        // 迟到丢帧全额 + 防积压跳过 1/4 计「跟不上」（见 DegradePolicy.badDelta）。
         // 宽限期内也要同步基线，否则宽限结束时 delta = 启动以来全部丢帧，必然误降级。
-        if MonotonicClock.now() - startTime < 6.0 {
-            lastDroppedLate = s.droppedLate
-            return
-        }
-        let delta = s.droppedLate >= lastDroppedLate ? s.droppedLate - lastDroppedLate : 0
+        let dDrop = s.droppedLate >= lastDroppedLate ? s.droppedLate - lastDroppedLate : 0
+        let dSkip = s.skippedBacklog >= lastSkippedBacklog ? s.skippedBacklog - lastSkippedBacklog : 0
         lastDroppedLate = s.droppedLate
-        // 冷却 10s：避免降级 → 重启 → 又降级 的循环（每次重启都会新建一个 VT processor，永不释放）
-        if MonotonicClock.now() - lastDegradeAt < 10 { return }
-        if DegradePolicy().evaluate(lateDelta: delta, consecutiveFailures: 0) == .degrade, degradeLevel < 2 {
+        lastSkippedBacklog = s.skippedBacklog
+        let delta = DegradePolicy.badDelta(droppedDelta: dDrop, skippedDelta: dSkip)
+        guard degradeLevel < 3, !currentPlanPassthrough else { return }
+        if watchdogGate.shouldDegrade(lateDelta: delta,
+                                      secondsSinceStart: now - startTime,
+                                      secondsSinceLastDegrade: now - lastDegradeAt) {
             degradeLevel += 1
-            lastDegradeAt = MonotonicClock.now()
+            lastDegradeAt = now
             watchdogRestart = true
             NSLog("FlowLight: watchdog → 降级到 level %d（迟到 +%llu/s）", degradeLevel, delta)
             restartAction?()

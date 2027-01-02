@@ -241,6 +241,29 @@ final class PresentationSchedulerTests: XCTestCase {
         XCTAssertEqual(backend.submitCount, 3)
     }
 
+    func testBacklogSkipsInterpInsteadOfQueueing() {
+        // 防积压（2027-01-02）：后端上一对还没完成时，下一对跳过插帧填上一帧保节拍，
+        // 不往后端队列里塞迟到工作；后端排空后恢复插帧。
+        let plan = FrameRatePlanner.forced(sourceFPS: 30, displayHz: 160, multiplier: 4)
+        let backend = FakeBackend()
+        backend.holdCompletion = true
+        let sched = PresentationScheduler(plan: plan, backend: backend)
+        for i in 0..<4 {
+            sched.submit(FakeBackend.makeFrame(id: UInt64(i + 1),
+                                               hostSeconds: Double(i) / 30.0,
+                                               luma: UInt8(20 + i * 12)))
+        }
+        // 第 1 对提交后在途，后 2 对被跳过
+        XCTAssertEqual(backend.submitCount, 1)
+        XCTAssertEqual(sched.snapshot().skippedBacklog, 2)
+        // 排空后下一对恢复提交
+        backend.finishPending()
+        backend.holdCompletion = false
+        sched.submit(FakeBackend.makeFrame(id: 5, hostSeconds: 4.0 / 30.0, luma: 68))
+        XCTAssertEqual(backend.submitCount, 2)
+        XCTAssertEqual(sched.snapshot().skippedBacklog, 2)
+    }
+
     func testQueueTrimDropsOldest() {
         let plan = makePlan(30, 60)
         let backend = FakeBackend()

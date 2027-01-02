@@ -10,6 +10,8 @@ public final class PresentationScheduler {
         public var presented: UInt64 = 0
         public var interpolated: UInt64 = 0
         public var droppedLate: UInt64 = 0
+        /// 后端积压时主动跳过插帧的源帧对数（填上一帧保节拍，见 submit 防积压）。
+        public var skippedBacklog: UInt64 = 0
         public var repeated: UInt64 = 0
         public var duplicates: UInt64 = 0
         public var sceneCuts: UInt64 = 0
@@ -42,6 +44,11 @@ public final class PresentationScheduler {
     private var lastPresentedPTS: Double?
     private var nextRequestID: UInt64 = 1
     private var pairIndex: Int = 0
+    /// 在途插帧请求（防积压用）：后端 p50 ~20ms、源帧间隔 33ms，正常提交时应为 0；
+    /// 抖动尖峰（p99 40–48ms 实测）时若继续往 VT 顺序队列里塞，后续每对都排队等，
+    /// 延迟级联放大、呈现停顿后连发（观感丢帧）。此时跳过本对插帧、填上一帧保节拍，
+    /// 等后端排空再恢复——一次非插帧远好过一串迟到槽堵队列。
+    private var pendingRequests: Set<UInt64> = []
     private var stats = Stats()
     private var interpSamples: [Double] = []
     // FL_PERF_LOG=1 诊断：源帧 MAD 均值（判重复/切镜的依据）
@@ -71,6 +78,7 @@ public final class PresentationScheduler {
     public func reset() {
         lock.lock(); defer { lock.unlock() }
         queue.removeAll()
+        pendingRequests.removeAll()
         pairIndex = 0
         lastFrame = nil
         lastPresented = nil
@@ -101,7 +109,11 @@ public final class PresentationScheduler {
             let phases = plan.isPassthrough ? [] : plan.phases(forPair: pairIndex)
             if !plan.isPassthrough { pairIndex += 1 }
             let prevT = MonotonicClock.seconds(fromTicks: prev.hostTime)
-            let wantInterp = !analysis.isDuplicate && !analysis.isSceneCut && !phases.isEmpty
+            let backlog = !pendingRequests.isEmpty
+            if backlog, !analysis.isDuplicate, !analysis.isSceneCut, !phases.isEmpty {
+                stats.skippedBacklog += 1
+            }
+            let wantInterp = !analysis.isDuplicate && !analysis.isSceneCut && !phases.isEmpty && !backlog
 
             var queuedInterp = false
             if wantInterp {
@@ -116,6 +128,7 @@ public final class PresentationScheduler {
                     let request = InterpolationRequest(previous: prev, current: packet,
                                                        phases: phases, outputs: outs)
                     pending = (request, rid)
+                    pendingRequests.insert(rid)
                     queuedInterp = true
                 }
             }
@@ -137,10 +150,13 @@ public final class PresentationScheduler {
         trimLocked()
         if ProcessInfo.processInfo.environment["FL_PERF_LOG"] == "1",
            stats.submitted % 90 == 0, perfMadCount > 0 {
-            perfLine = String(format: "FlowLight perf sched submitted %llu presented %llu interp %llu dup %llu cut %llu dropped %llu repeated %llu queued %d madAvg %.2f",
+            let sorted = interpSamples.sorted()
+            let p50 = sorted.isEmpty ? 0 : sorted[sorted.count / 2]
+            let p99 = sorted.isEmpty ? 0 : sorted[min(sorted.count - 1, Int(Double(sorted.count) * 0.99))]
+            perfLine = String(format: "FlowLight perf sched submitted %llu presented %llu interp %llu dup %llu cut %llu dropped %llu skipped %llu repeated %llu queued %d madAvg %.2f interpP50 %.1fms interpP99 %.1fms",
                               stats.submitted, stats.presented, stats.interpolated,
-                              stats.duplicates, stats.sceneCuts, stats.droppedLate,
-                              stats.repeated, queue.count, perfMadSum / Double(perfMadCount))
+                              stats.duplicates, stats.sceneCuts, stats.droppedLate, stats.skippedBacklog,
+                              stats.repeated, queue.count, perfMadSum / Double(perfMadCount), p50, p99)
             perfMadSum = 0; perfMadCount = 0
         }
         lock.unlock()
@@ -158,6 +174,7 @@ public final class PresentationScheduler {
     private func complete(requestID: UInt64, result: Result<InterpolationResult, FLError>, start: Double) {
         let ms = (MonotonicClock.now() - start) * 1000
         lock.lock(); defer { lock.unlock() }
+        pendingRequests.remove(requestID)
         switch result {
         case .success(let r):
             recordLatency(ms)

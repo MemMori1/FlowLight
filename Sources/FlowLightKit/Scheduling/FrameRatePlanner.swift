@@ -156,6 +156,30 @@ public enum FrameRatePlanner {
                         ratio: Double(m), integerMultiplier: m, judderFree: ok, note: nil)
     }
 
+    /// 强制倍率的预算封顶版（2027-01-02 丢帧修复）：
+    /// - 降级阶梯：degradeLevel 每升一级实际倍率降一档（4×→3×→2×→直通）。
+    ///   旧看门狗对强制模式只跳过 LLFI / 直通，4× 降一级后计划不变、只多一次重启停顿。
+    /// - 目标封顶：不超过显示刷新率（呈现不出来只会积压队列被 trim 丢帧）；
+    ///   源 ≥59fps 时再封顶 120fps（每对预算 ≤16.9ms，3×/4× 后端 ~20ms 跟不上，
+    ///   如屏幕源 60fps 强制 4× 目标 240fps 是必然严重丢帧）。
+    /// 封顶/降级后 note 说明原因，UI 标签显示实际倍率。
+    public static func forcedCapped(sourceFPS: Double, displayHz: Double,
+                                    multiplier: Int, degradeLevel: Int = 0) -> RatePlan {
+        var m = max(1, multiplier - max(0, degradeLevel))
+        let cap = sourceFPS >= 59 ? min(displayHz, 120) : displayHz
+        while m > 1, sourceFPS * Double(m) > cap + 0.001 { m -= 1 }
+        var plan = forced(sourceFPS: sourceFPS, displayHz: displayHz, multiplier: m)
+        if m < multiplier {
+            let why = degradeLevel > 0 && m <= multiplier - degradeLevel
+                ? "看门狗降级至 \(m)×" : "目标封顶 \(fmt(cap))fps，实际 \(m)×"
+            plan = RatePlan(sourceFPS: plan.sourceFPS, displayHz: plan.displayHz,
+                            targetFPS: plan.targetFPS, ratio: plan.ratio,
+                            integerMultiplier: plan.integerMultiplier,
+                            judderFree: plan.judderFree, note: why)
+        }
+        return plan
+    }
+
     /// 整数倍率的相位列表：2× [0.5] / 3× [1/3, 2/3] / 4× [0.25, 0.5, 0.75]。
     public static func phases(multiplier: Int) -> [Float] {
         guard multiplier >= 2 else { return [] }
