@@ -2,26 +2,82 @@ import AppKit
 import FlowLightKit
 import SwiftUI
 
-/// 设置中心（⌘,）：HIG Settings——分组表单、改动立即生效、无确定/取消、
-/// 标题随标签、记住上次标签。玻璃只在功能层，设置内容用系统材质。
+/// 设置中心（⌘,）：左侧边栏 + 右侧内容（系统设置式），分组表单、
+/// 改动立即生效、无确定/取消、记住上次选中项。玻璃只在功能层（侧边栏），
+/// 设置内容用系统材质。10 个分类挤顶部标签太难找，改侧边栏一眼定位。
 struct SettingsView: View {
     @ObservedObject var model: AppModel
     @AppStorage("settingsTab") private var tab = "interp"
 
+    private struct Item: Identifiable {
+        let id: String
+        let title: String
+        let icon: String
+    }
+    private struct Group: Identifiable {
+        let id: String
+        let title: String
+        let items: [Item]
+    }
+    private let groups: [Group] = [
+        Group(id: "picture", title: "画面", items: [
+            Item(id: "interp", title: "插帧", icon: "film.stack"),
+            Item(id: "upscale", title: "超分", icon: "wand.and.stars"),
+            Item(id: "framing", title: "画面", icon: "crop"),
+            Item(id: "filters", title: "滤镜", icon: "camera.filters"),
+            Item(id: "hdr", title: "HDR", icon: "sun.max"),
+        ]),
+        Group(id: "output", title: "输出", items: [
+            Item(id: "record", title: "录制", icon: "record.circle"),
+            Item(id: "audio", title: "音频", icon: "speaker.wave.2"),
+        ]),
+        Group(id: "general", title: "通用", items: [
+            Item(id: "profiles", title: "配置文件", icon: "person.crop.rectangle.stack"),
+            Item(id: "hotkeys", title: "快捷键", icon: "keyboard"),
+            Item(id: "about", title: "关于", icon: "info.circle"),
+        ]),
+    ]
+    private var selectedTitle: String {
+        groups.flatMap(\.items).first { $0.id == tab }?.title ?? "设置"
+    }
+
     var body: some View {
-        TabView(selection: $tab) {
-            Tab("插帧", systemImage: "film.stack", value: "interp") { interpTab }
-            Tab("超分", systemImage: "wand.and.stars", value: "upscale") { upscaleTab }
-            Tab("画面", systemImage: "crop", value: "framing") { framingTab }
-            Tab("滤镜", systemImage: "camera.filters", value: "filters") { filtersTab }
-            Tab("HDR", systemImage: "sun.max", value: "hdr") { hdrTab }
-            Tab("录制", systemImage: "record.circle", value: "record") { recordTab }
-            Tab("音频", systemImage: "speaker.wave.2", value: "audio") { audioTab }
-            Tab("配置文件", systemImage: "person.crop.rectangle.stack", value: "profiles") { profilesTab }
-            Tab("快捷键", systemImage: "keyboard", value: "hotkeys") { hotkeysTab }
-            Tab("关于", systemImage: "info.circle", value: "about") { aboutTab }
+        NavigationSplitView {
+            List(selection: $tab) {
+                ForEach(groups) { group in
+                    Section(group.title) {
+                        ForEach(group.items) { item in
+                            Label(item.title, systemImage: item.icon)
+                                .tag(item.id)
+                        }
+                    }
+                }
+            }
+            .listStyle(.sidebar)
+            .navigationSplitViewColumnWidth(min: 170, ideal: 190, max: 240)
+        } detail: {
+            detail
+                .navigationTitle(selectedTitle)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(width: 620, height: 460)
+        .navigationSplitViewStyle(.balanced)
+        .frame(minWidth: 720, idealWidth: 780, minHeight: 500, idealHeight: 540)
+    }
+
+    @ViewBuilder
+    private var detail: some View {
+        switch tab {
+        case "upscale": upscaleTab
+        case "framing": framingTab
+        case "filters": filtersTab
+        case "hdr": hdrTab
+        case "record": recordTab
+        case "audio": audioTab
+        case "profiles": profilesTab
+        case "hotkeys": hotkeysTab
+        case "about": aboutTab
+        default: interpTab
+        }
     }
 
     private func grouped<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {

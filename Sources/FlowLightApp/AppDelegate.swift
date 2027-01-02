@@ -463,9 +463,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSApp.activate(ignoringOtherApps: true)
             return
         }
-        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 620, height: 460),
-                         styleMask: [.titled, .closable, .fullSizeContentView],
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 780, height: 540),
+                         styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
                          backing: .buffered, defer: false)
+        w.minSize = NSSize(width: 720, height: 500)
         w.title = "FlowLight 设置"
         w.isReleasedWhenClosed = false
         w.contentView = NSHostingView(rootView: SettingsView(model: model))
