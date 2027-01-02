@@ -17,6 +17,10 @@ public final class PresentationScheduler {
         public var staleSkipped: UInt64 = 0
         /// droppedLate 构成（排查用）：队列 trim / 队头宽限到期 / 后端失败。
         public var droppedTrim: UInt64 = 0
+        /// 队头插帧槽迟到被填帧呈现的次数（保节拍，不计 droppedLate、不触发看门狗）。
+        public var filledLate: UInt64 = 0
+        /// 自适应额外延迟（ms）：迟到填帧/提交迟滞时自动加、稳定后衰减，见 adaptiveExtraDelay。
+        public var adaptiveExtraDelayMs: Double = 0
         public var droppedHead: UInt64 = 0
         public var droppedFailure: UInt64 = 0
         /// 后端积压时主动跳过插帧的源帧对数（填上一帧保节拍，见 submit 防积压）。
@@ -34,9 +38,11 @@ public final class PresentationScheduler {
 
     private struct Slot {
         let outputPTS: Double
-        let isInterpolated: Bool
+        var isInterpolated: Bool
         let requestID: UInt64
         var frame: FramePacket?
+        /// 插帧槽迟到时的填帧（上一唯一帧）：填帧保节拍，不整波丢槽。
+        var fillFrame: FramePacket?
     }
 
     private let plan: RatePlan
@@ -68,6 +74,23 @@ public final class PresentationScheduler {
     public static let pendingExpirySeconds: Double = 0.25
     private var stats = Stats()
     private var interpSamples: [Double] = []
+    /// 自适应 headroom（2027-01-02 全屏周期突降修复）：源交付偶发塌陷后
+    /// 帧成串迟到到达，槽位出生即过期、队头整波被丢，出帧周期性腰斩
+    /// （diagnostics.log 实测每 20–40 秒一波 head +63~153、p50 稳 25ms）。
+    /// 迟到填帧或提交迟滞大时自动给新槽加额外延迟（上限 40ms），
+    /// 把首槽余量补回来；稳定 5 秒后逐对衰减回 0，长期延迟不涨。
+    /// 代价：突降期间音画差最多 40ms（音频走固定 delay），看电影无感，
+    /// 远好过出帧腰斩。衰减后自动对齐。
+    private var adaptiveExtraDelay: Double = 0
+    private var lastAdaptiveBumpAt: Double = -1e9
+    public static let adaptiveExtraDelayCap: Double = 0.040
+
+    /// 迟到事件时抬高自适应延迟（须持锁）。target 为希望至少达到的额外延迟。
+    private func bumpAdaptiveLocked(toAtLeast target: Double, now: Double) {
+        let capped = min(Self.adaptiveExtraDelayCap, max(0, target))
+        if capped > adaptiveExtraDelay { adaptiveExtraDelay = capped }
+        lastAdaptiveBumpAt = now
+    }
     /// 真实源帧率识别 + 理想时间网格（2027-01-02 90fps 不流畅修复）：
     /// 24fps 内容在 160Hz 屏上每帧停 6/7 个刷新（37.5/43.75ms 交替），
     /// 采集时间戳自带这种不均；相位槽按真实时间戳切分就把不均带进输出。
@@ -120,6 +143,8 @@ public final class PresentationScheduler {
         lastPresentedPTS = nil
         stats = Stats()
         interpSamples.removeAll()
+        adaptiveExtraDelay = 0
+        lastAdaptiveBumpAt = -1e9
     }
 
     // MARK: - 采集侧
@@ -131,6 +156,15 @@ public final class PresentationScheduler {
         lock.lock()
         stats.submitted += 1
         let t = MonotonicClock.seconds(fromTicks: packet.hostTime)
+        // 提交迟滞：源交付塌陷后帧在采集队列里积压，hostTime 已旧、
+        // submit 才到。迟滞直接吃首槽余量，按迟滞抬自适应延迟补回。
+        // lag 超 0.5s 视为时钟域不一致（测试假时间戳）忽略。
+        let submitLag = MonotonicClock.now() - t
+        if submitLag > 0.012, submitLag < 0.5 {
+            bumpAdaptiveLocked(toAtLeast: submitLag - 0.008, now: t)
+        } else if t - lastAdaptiveBumpAt > 5, adaptiveExtraDelay > 0 {
+            adaptiveExtraDelay = max(0, adaptiveExtraDelay - 0.0001)
+        }
 
         if let prev = lastFrame, let prevUnique = lastUniqueFrame {
             let analysis = FrameAnalysis.compare(prev.buffer, packet.buffer)
@@ -171,6 +205,14 @@ public final class PresentationScheduler {
                 // 源丢帧 / 暂停 / seek：重新锚定到真实时间，不追赶旧网格。
                 gridNext = t
                 gridPrev = t - interval
+            } else if t - gridNext > interval * 0.5 {
+                // 网格滞后真实时间超过半个源间隔（交付塌陷后追赶）：
+                // 把网格前移、只留 0.25 间隔滞后。旧版等滞后 >0.75 间隔才
+                // 锚定，15–30ms 滞后长期吃掉首槽余量，槽出生即过期整波丢。
+                // 正常 60Hz 采集量化滞后 ≤~0.3 间隔，不误触发。
+                gridNext += (t - gridNext) - interval * 0.25
+                gridPrev = gridNext - interval
+                bumpAdaptiveLocked(toAtLeast: adaptiveExtraDelay + 0.004, now: t)
             } else {
                 // 网格慢速对齐真实时间：均值间隔仍有小误差时漂移不累积，
                 // 5% 拉力对相位均匀性的影响远小于漂移吃余量的危害。
@@ -200,8 +242,9 @@ public final class PresentationScheduler {
                     let rid = nextRequestID
                     nextRequestID += 1
                     for phase in phases {
-                        let pts = gridPrev + Double(phase) * interval + delay
-                        queue.append(Slot(outputPTS: pts, isInterpolated: true, requestID: rid, frame: nil))
+                        let pts = gridPrev + Double(phase) * interval + delay + adaptiveExtraDelay
+                        queue.append(Slot(outputPTS: pts, isInterpolated: true, requestID: rid,
+                                          frame: nil, fillFrame: prevUnique))
                     }
                     let request = InterpolationRequest(previous: prevUnique, current: packet,
                                                        phases: phases, outputs: outs)
@@ -215,11 +258,11 @@ public final class PresentationScheduler {
                 // 填上一唯一帧保持输出节拍，否则呈现侧只能重复 tick，
                 // 出帧掉到源帧率附近（2027-01-01 HDR 图案实测出 37fps）。
                 for phase in phases {
-                    let pts = gridPrev + Double(phase) * interval + delay
+                    let pts = gridPrev + Double(phase) * interval + delay + adaptiveExtraDelay
                     queue.append(Slot(outputPTS: pts, isInterpolated: false, requestID: 0, frame: prevUnique))
                 }
             }
-            queue.append(Slot(outputPTS: gridNext + delay, isInterpolated: false, requestID: 0, frame: packet))
+            queue.append(Slot(outputPTS: gridNext + delay + adaptiveExtraDelay, isInterpolated: false, requestID: 0, frame: packet))
         } else {
             // 第一帧：不做延迟，立即呈现；同时锚定理想网格。
             queue.append(Slot(outputPTS: t, isInterpolated: false, requestID: 0, frame: packet))
@@ -287,19 +330,37 @@ public final class PresentationScheduler {
         guard !expired.isEmpty else { return }
         for (rid, _) in expired {
             pendingRequests.removeValue(forKey: rid)
-            let before = queue.count
-            queue.removeAll { $0.requestID == rid && $0.frame == nil }
-            stats.droppedLate += UInt64(before - queue.count)
+            // 未就绪槽转填帧保节拍，不删槽（删槽即丢输出节拍）
+            for i in queue.indices where queue[i].requestID == rid && queue[i].frame == nil {
+                queue[i].frame = queue[i].fillFrame ?? lastPresented
+                queue[i].isInterpolated = false
+                stats.filledLate += 1
+            }
             stats.expiredRequests += 1
             NSLog("FlowLight: 插帧请求 %llu 回调丢失已过期回收，恢复插帧", rid)
         }
     }
 
     private func trimLocked() {
-        while queue.count > maxQueue {
-            // 优先丢未就绪的插帧槽，保源帧槽：旧版无条件丢队首，
-            // 队头被 nil 插帧槽堵住时源帧槽被静默 trim（不计数），
-            // 出帧从 48 掉到 35 还看不出丢在哪（2027-01-02 截图）。
+        // 队列超容（源交付塌陷后成串到达）：先把较旧的未就绪插帧槽
+        // 转填帧保节拍（呈现侧照常逐槽出帧），不整波丢槽；
+        // 只有超过 2 倍容量（长停顿后的大积压）才真丢，保源帧槽优先。
+        if queue.count > maxQueue {
+            var converted = false
+            for i in queue.indices where i < queue.count - 3
+                && queue[i].isInterpolated && queue[i].frame == nil {
+                queue[i].frame = queue[i].fillFrame ?? lastPresented
+                queue[i].isInterpolated = false
+                stats.filledLate += 1
+                stats.droppedHead += 1
+                converted = true
+            }
+            if converted {
+                bumpAdaptiveLocked(toAtLeast: adaptiveExtraDelay + 0.004,
+                                   now: MonotonicClock.now())
+            }
+        }
+        while queue.count > maxQueue * 2 {
             if let idx = queue.firstIndex(where: { $0.isInterpolated && $0.frame == nil }) {
                 queue.remove(at: idx)
             } else {
@@ -325,7 +386,10 @@ public final class PresentationScheduler {
                 // （实测 90fps 目标 out 只剩 60、stale 30/s）。
                 if queue.count > 1, queue[1].frame != nil,
                    queue[1].outputPTS <= target + tolerance,
-                   target - first.outputPTS > outInterval {
+                   target - first.outputPTS > outInterval * 3 {
+                    // 阈值 3 个输出间隔：迟到 1–2 个间隔的就绪帧照常呈现
+                    // （display tick 比输出间隔密，逐 tick 能追回），
+                    // 旧版 >1 间隔就跳，交付塌陷后就绪帧也整波被跳。
                     queue.removeFirst()
                     stats.staleSkipped += 1
                     continue
@@ -337,14 +401,27 @@ public final class PresentationScheduler {
                 if f.flags.contains(.interpolated) { stats.interpolated += 1 }
                 return f
             }
-            // 队头阻塞限时：插帧槽没就绪只等半个输出间隔的宽限，
-            // 旧版等 lateThreshold（2×24fps 时 31ms）才丢，期间源帧槽
-            // 全堵在后面被 trim，出帧崩塌。宽限后丢插帧槽、源帧照常呈现。
+            // 队头阻塞限时 + 填帧保节拍（2027-01-02 全屏周期突降修复）：
+            // 插帧槽没就绪先等宽限（下一槽未到期时等它不伤节拍，迟到
+            // 呈现真插帧好过填帧）；下一槽已到期还等就会堵队列，此时
+            // 不丢槽——填上一唯一帧呈现，输出节拍不断、出帧不腰斩，
+            // 迟到完成的插帧结果自然作废。填帧不计 droppedLate，
+            // 看门狗不会因源交付塌陷误降级；同时抬自适应延迟，
+            // 后续槽首槽余量补回，整波只填头几槽就恢复真插帧。
             let grace = min(lateThreshold, max(tolerance, outInterval * 0.5))
-            if target - first.outputPTS > grace {
+            let overdue = target - first.outputPTS
+            let nextDue = queue.count > 1 && queue[1].outputPTS <= target + tolerance
+            if overdue > grace, nextDue || overdue > lateThreshold {
                 queue.removeFirst()
-                stats.droppedLate += 1
+                stats.filledLate += 1
                 stats.droppedHead += 1
+                bumpAdaptiveLocked(toAtLeast: adaptiveExtraDelay + 0.004, now: target)
+                if let fill = first.fillFrame ?? lastPresented {
+                    lastPresented = fill
+                    lastPresentedPTS = first.outputPTS
+                    stats.presented += 1
+                    return fill
+                }
                 continue
             }
             break
@@ -363,6 +440,7 @@ public final class PresentationScheduler {
         lock.lock(); defer { lock.unlock() }
         var s = stats
         s.queued = queue.count
+        s.adaptiveExtraDelayMs = adaptiveExtraDelay * 1000
         let sorted = interpSamples.sorted()
         if !sorted.isEmpty {
             s.interpP50Ms = sorted[sorted.count / 2]

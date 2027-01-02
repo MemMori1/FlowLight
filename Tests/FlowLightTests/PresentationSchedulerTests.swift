@@ -153,7 +153,7 @@ final class PresentationSchedulerTests: XCTestCase {
         XCTAssertEqual(sched.snapshot().sceneCuts, 1)
     }
 
-    func testLateSlotIsDropped() {
+    func testLateSlotFillsInsteadOfDropping() {
         let plan = makePlan(30, 60)
         let backend = FakeBackend()
         backend.holdCompletion = true
@@ -168,10 +168,16 @@ final class PresentationSchedulerTests: XCTestCase {
         XCTAssertEqual(r1?.id, 1)
         XCTAssertEqual(sched.snapshot().repeated, 1)
 
-        // 晚到 50ms（> 1.5 × 1/60 = 25ms）→ 丢插帧槽，返回源帧
+        // 晚到 50ms：不丢槽，填上一唯一帧保节拍（2027-01-02 全屏突降修复），
+        // 不计 droppedLate（看门狗不误降级），自适应延迟已抬高
         let r2 = sched.nextFrame(forTarget: 0.100)
-        XCTAssertEqual(r2?.id, 2)
-        XCTAssertEqual(sched.snapshot().droppedLate, 1)
+        XCTAssertEqual(r2?.id, 1)
+        XCTAssertEqual(sched.snapshot().filledLate, 1)
+        XCTAssertEqual(sched.snapshot().droppedLate, 0)
+        XCTAssertGreaterThan(sched.snapshot().adaptiveExtraDelayMs, 0)
+        // 下一 tick 源帧照常呈现，节拍不断
+        let r3 = sched.nextFrame(forTarget: 0.107)
+        XCTAssertEqual(r3?.id, 2)
     }
 
     func testPassthroughHasNoDelayAndNoInterpolation() {
@@ -274,7 +280,8 @@ final class PresentationSchedulerTests: XCTestCase {
         for i in 0..<4 {
             sched.submit(FakeBackend.makeFrame(id: UInt64(i + 1), hostSeconds: Double(i) / 30.0, luma: UInt8(20 + i * 30)))
         }
-        XCTAssertLessThanOrEqual(sched.snapshot().queued, 2)
+        // 队列硬上限 2 倍容量（超容先转填帧保节拍，长积压才真丢）
+        XCTAssertLessThanOrEqual(sched.snapshot().queued, 4)
     }
 }
 
@@ -295,10 +302,10 @@ extension PresentationSchedulerTests {
         XCTAssertEqual(backend.submitCount, 2)
     }
 
-    func testHeadOfLineGraceDropsInterpPresentsSource() {
+    func testHeadOfLineGraceFillsInterpPresentsSourceNext() {
         // 插帧槽没就绪只等半个输出间隔：2×30 插帧槽 0.05，
-        // target 0.062（晚 12ms > 宽限 8.3ms）应丢插帧槽呈现源帧，
-        // 不等旧 lateThreshold 25ms 把源帧堵在后面。
+        // target 0.062（晚 12ms > 宽限 8.3ms、下一槽已到期）填上一帧
+        // 保节拍，不丢槽、不堵队列；下一 tick 源帧呈现。
         let plan = makePlan(30, 60)
         let backend = FakeBackend()
         backend.holdCompletion = true
@@ -307,7 +314,69 @@ extension PresentationSchedulerTests {
         _ = sched.nextFrame(forTarget: 0)
         sched.submit(FakeBackend.makeFrame(id: 2, hostSeconds: 1.0 / 30.0, luma: 24))
         let r = sched.nextFrame(forTarget: 0.062)
-        XCTAssertEqual(sched.snapshot().droppedLate, 1)   // 插帧槽已丢，不堵队列
-        XCTAssertEqual(r?.id, 2)   // 源帧槽随即呈现（tolerance 内到期）
+        XCTAssertEqual(sched.snapshot().filledLate, 1)   // 填帧保节拍
+        XCTAssertEqual(sched.snapshot().droppedLate, 0)  // 不计迟到丢帧
+        XCTAssertEqual(r?.id, 1)   // 填上一唯一帧
+        let r2 = sched.nextFrame(forTarget: 0.067)
+        XCTAssertEqual(r2?.id, 2)  // 源帧槽随即呈现
+    }
+}
+
+extension PresentationSchedulerTests {
+    func testBurstLateWaveFillsAndKeepsCadence() {
+        // 全屏周期突降回归（2027-01-02 diagnostics.log）：源交付塌陷后
+        // 成串到达、后端未完成，旧版队头整波丢槽出帧腰斩。
+        // 新版逐槽填帧：presented 不断、droppedLate 不涨、自适应延迟抬高。
+        let plan = FrameRatePlanner.forced(sourceFPS: 24, displayHz: 160, multiplier: 3)
+        let backend = FakeBackend()
+        backend.holdCompletion = true
+        let sched = PresentationScheduler(plan: plan, backend: backend,
+                                          headroom: PhaseMath.metalFlowHeadroom)
+        sched.submit(FakeBackend.makeFrame(id: 1, hostSeconds: 0, luma: 20))
+        _ = sched.nextFrame(forTarget: 0)
+        // 4 对源帧成串到达（后端一直不完成 = 塌陷后积压）
+        for i in 1...4 {
+            sched.submit(FakeBackend.makeFrame(id: UInt64(i + 1),
+                                               hostSeconds: Double(i) / 24.0,
+                                               luma: UInt8(20 + i * 10)))
+        }
+        // 以 160Hz tick 消费 0.5 秒
+        var presentedBefore = sched.snapshot().presented
+        var t = 0.0
+        while t < 0.5 {
+            _ = sched.nextFrame(forTarget: t)
+            t += 1.0 / 160.0
+        }
+        let st = sched.snapshot()
+        XCTAssertGreaterThan(st.filledLate, 0, "迟到槽应填帧而非丢弃")
+        XCTAssertEqual(st.droppedLate, 0, "填帧不计迟到丢帧，看门狗不误降级")
+        XCTAssertGreaterThan(st.presented - presentedBefore, 10, "出帧节拍应保持")
+        XCTAssertGreaterThan(st.adaptiveExtraDelayMs, 0, "自适应 headroom 应抬高")
+        XCTAssertLessThanOrEqual(st.adaptiveExtraDelayMs, 40.0, "自适应延迟有上限")
+        presentedBefore = st.presented
+        _ = presentedBefore
+    }
+
+    func testAdaptiveExtraDelayDecaysWhenStable() {
+        // 填帧抬高自适应延迟后，稳定提交（无新填帧）5 秒后逐对衰减。
+        let plan = makePlan(30, 60)
+        let backend = FakeBackend()
+        backend.holdCompletion = true
+        let sched = PresentationScheduler(plan: plan, backend: backend)
+        sched.submit(FakeBackend.makeFrame(id: 1, hostSeconds: 0, luma: 16))
+        _ = sched.nextFrame(forTarget: 0)
+        sched.submit(FakeBackend.makeFrame(id: 2, hostSeconds: 1.0 / 30.0, luma: 24))
+        _ = sched.nextFrame(forTarget: 0.100)   // 填帧，抬延迟
+        let raised = sched.snapshot().adaptiveExtraDelayMs
+        XCTAssertGreaterThan(raised, 0)
+        // 后端恢复，6 秒后继续提交：衰减开始
+        backend.holdCompletion = false
+        backend.finishPending()
+        for i in 0..<30 {
+            sched.submit(FakeBackend.makeFrame(id: UInt64(10 + i),
+                                               hostSeconds: 6.0 + Double(i) / 30.0,
+                                               luma: UInt8(30 + (i % 8) * 10)))
+        }
+        XCTAssertLessThan(sched.snapshot().adaptiveExtraDelayMs, raised)
     }
 }
