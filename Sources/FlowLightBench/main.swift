@@ -232,6 +232,49 @@ func makeTexturedSquareFrame(_ w: Int, _ h: Int, shift: Int) -> CVPixelBuffer? {
     return buf
 }
 
+
+/// 场景 4：背景平移 + 静止字幕条（字幕鬼影回归，2027-01-02 用户报 4× 字幕鬼影）。
+/// 字幕 = 黑描边 + 白笔画伪字形，位置不随背景动；GT 同理。
+func makeSubtitleFrame(_ w: Int, _ h: Int, shift: Int) -> CVPixelBuffer? {
+    var pb: CVPixelBuffer?
+    let attrs: [String: Any] = [kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()]
+    let rc = CVPixelBufferCreate(kCFAllocatorDefault, w, h, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                                 attrs as CFDictionary, &pb)
+    guard rc == kCVReturnSuccess, let buf = pb else { return nil }
+    CVPixelBufferLockBaseAddress(buf, [])
+    if let yBase = CVPixelBufferGetBaseAddressOfPlane(buf, 0) {
+        let stride = CVPixelBufferGetBytesPerRowOfPlane(buf, 0)
+        let p = yBase.assumingMemoryBound(to: UInt8.self)
+        for y in 0..<h {
+            for x in 0..<w {
+                p[y * stride + x] = UInt8(qualityTexture(x - shift, y).rounded())
+            }
+        }
+        // 字幕带 y 900..<1000：伪字形网格（格 28×44，笔画 6px，确定性伪随机开关）
+        for gy in 0..<2 {
+            for gx in 0..<34 {
+                let seed = (gx * 2654435761 + gy * 40503) & 0xffff
+                if seed % 5 == 0 { continue }  // 字间空
+                let x0 = 470 + gx * 28, y0 = 905 + gy * 48
+                // 黑描边底
+                for y in y0..<(y0 + 44) { memset(p + y * stride + x0, 24, 24) }
+                // 白笔画：横竖笔画按 seed 组合
+                if seed & 1 != 0 { for y in (y0 + 4)..<(y0 + 10) { memset(p + y * stride + x0 + 3, 238, 18) } }
+                if seed & 2 != 0 { for y in (y0 + 19)..<(y0 + 25) { memset(p + y * stride + x0 + 3, 238, 18) } }
+                if seed & 4 != 0 { for y in (y0 + 34)..<(y0 + 40) { memset(p + y * stride + x0 + 3, 238, 18) } }
+                if seed & 8 != 0 { for y in (y0 + 4)..<(y0 + 40) { memset(p + y * stride + x0 + 3, 238, 6) } }
+                if seed & 16 != 0 { for y in (y0 + 4)..<(y0 + 40) { memset(p + y * stride + x0 + 15, 238, 6) } }
+                if seed & 32 != 0 { for y in (y0 + 4)..<(y0 + 40) { memset(p + y * stride + x0 + 9, 238, 6) } }
+            }
+        }
+    }
+    if let uvBase = CVPixelBufferGetBaseAddressOfPlane(buf, 1) {
+        memset(uvBase, 128, CVPixelBufferGetBytesPerRowOfPlane(buf, 1) * h / 2)
+    }
+    CVPixelBufferUnlockBaseAddress(buf, [])
+    return buf
+}
+
 // ---------- P010（10-bit）场景与读回（P1-1 10-bit 画质评测） ----------
 
 func makeP010Textured(_ w: Int, _ h: Int, shift: Int, square: Bool) -> CVPixelBuffer? {
@@ -903,6 +946,37 @@ case "quality":
         } catch { print("  MetalFlow 失败: \(error)") }
     }
 
+
+
+    // 场景 4：背景平移 12px + 静止字幕（4× 三相位，字幕带单独报 PSNR）
+    print("== 画质评测 4：背景平移 12px + 静止字幕（4× 鬼影回归）==")
+    if let s0 = makeSubtitleFrame(W, H, shift: 0), let s1 = makeSubtitleFrame(W, H, shift: 12) {
+        let phases4: [Float] = [0.25, 0.5, 0.75]
+        let pv4 = FramePacket(id: 1, pts: CMTime(value: 0, timescale: 30), hostTime: 0, format: fmt, buffer: s0)
+        let cu4 = FramePacket(id: 2, pts: CMTime(value: 2, timescale: 30), hostTime: 0, format: fmt, buffer: s1)
+        do {
+            let be = MetalFlowBackend()
+            try be.prepare(InterpolationConfig(width: W, height: H, pixelFormat: .nv12, phases: phases4, multiplier: 4))
+            let outs = be.dequeueOutputs(3); let sem = DispatchSemaphore(value: 0); var res: Result<InterpolationResult, FLError>?
+            be.submit(InterpolationRequest(previous: pv4, current: cu4, phases: phases4, outputs: outs)) { r in res = r; sem.signal() }
+            sem.wait(); be.teardown()
+            if case .success(let r)? = res {
+                for (i, f) in r.frames.enumerated() {
+                    let gtShift = [3, 6, 9][i]
+                    if let g = makeSubtitleFrame(W, H, shift: gtShift) {
+                        let gtFull = lumaFromNV12(g).map { min(255.0, max(0.0, ($0 - 16.0) * 255.0 / 219.0)) }
+                        let outL = lumaFromBGRA(f.buffer)
+                        var band: [Double] = [], gb: [Double] = []
+                        for y in 890..<1010 { for x in 450..<1470 {
+                            band.append(outL[y * W + x]); gb.append(gtFull[y * W + x])
+                        } }
+                        print(String(format: "  MetalFlow 4× t=%.2f  全图 %.2f dB · 字幕带 %.2f dB",
+                                     phases4[i], psnrLuma(outL, gtFull), psnrLuma(band, gb)))
+                    }
+                }
+            }
+        } catch { print("  MetalFlow 失败: \(error)") }
+    }
 
 case "quality10":
     print("== 画质评测（10-bit P010 路径）：平移 8px + 带纹理遮挡 ==")

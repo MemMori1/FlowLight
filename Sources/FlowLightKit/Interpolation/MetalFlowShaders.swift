@@ -123,30 +123,45 @@ kernel void warp_blend(texture2d<float, access::sample> prevY [[texture(0)]],
     float w = exp(-c / max(0.001, sigma));
     float conf = clamp((w - confMin) / max(0.0001, 1.0 - confMin), 0.0, 1.0);
 
-    float2 uv0 = uv - (t * f) / float2(W, H);
-    float2 uv1 = uv - ((1.0 - t) * b) / float2(W, H);
+    float2 wh = float2(W, H);
+    float2 uv0 = uv - (t * f) / wh;
+    float2 uv1 = uv - ((1.0 - t) * b) / wh;
+    float yA = prevY.sample(s, uv0).r;
+    float yB = curY.sample(s, uv1).r;
+    // 双向 warp 落点亮度不一致 = 遮挡或光流错（同点 f+b 一致性查不出的那种：
+    // 字幕区光流被背景带偏时 f/b 彼此一致、conf 很高，但落点对不上）
+    float photoErr = abs(yA - yB);
+    // 静止保护：同点两帧几乎没变（字幕/台标/静止背景）→ 中间帧就该等于它。
+    // 大源光流网格一格 32px，背景运动糊进字幕带是字幕鬼影主因（2027-01-02 用户报）
+    float y0 = prevY.sample(s, uv).r;
+    float y1 = curY.sample(s, uv).r;
+    float staticW = 1.0 - smoothstep(0.004, 0.018, abs(y0 - y1));
 
-    float3 A = flYUVToRGB(prevY.sample(s, uv0).r, prevUV.sample(s, uv0).rg);
-    float3 B = flYUVToRGB(curY.sample(s, uv1).r, curUV.sample(s, uv1).rg);
-    float3 warped = 0.5 * (A + B);
-    // 高置信时 fallback 权重≈0，跳过 F0/F1 四次采样（HDR 性能优化，2027-01-01）
+    float3 A = flYUVToRGB(yA, prevUV.sample(s, uv0).rg);
+    float3 B = flYUVToRGB(yB, curUV.sample(s, uv1).rg);
+    // 相位权重代替 50/50：t=0.25 更信 prev-warp，远帧错位贡献的鬼影减半
+    float3 warped = mix(A, B, t);
     float3 rgb = warped;
-    if (conf < 0.98) {
-        float3 F0 = flYUVToRGB(prevY.sample(s, uv).r, prevUV.sample(s, uv).rg);
-        float3 F1 = flYUVToRGB(curY.sample(s, uv).r, curUV.sample(s, uv).rg);
-        rgb = mix(mix(F0, F1, t), warped, conf);
+    bool needOrig = (conf < 0.98) || (staticW > 0.01) || (photoErr > 0.06);
+    float3 F0 = float3(0.0), F1 = float3(0.0);
+    if (needOrig) {
+        F0 = flYUVToRGB(y0, prevUV.sample(s, uv).rg);
+        F1 = flYUVToRGB(y1, curUV.sample(s, uv).rg);
+        // 回退用软最近帧而非交叉淡化：淡化在运动边缘必然双影
+        float3 fallback = mix(F0, F1, smoothstep(0.35, 0.65, t));
+        rgb = mix(fallback, warped, conf);
     }
 
-    // v4：边界带 → 在邻域 3×3 个「低分辨率光流候选」里选一个，
-    // 让 prev-warp 与 cur-warp 最自洽的那个（1/8 光流的边界值是混合出来的，
-    // 但邻域里同时存在「物体流」和「背景流」两个真实候选，直接选对的就行）。
-    // 触发条件：前后向不一致，或邻域光流不连续（边界带）—— 普通区域不做搜索，零额外代价。
+    // v4 候选搜索（触发：前后向不一致 / 光流不连续 / 光度不一致）：
+    // 邻域光流候选 + 零流（静止/字幕）+ 反向流，5 点十字块误差选最自洽的，
+    // 单像素误差在细笔画上逐相位翻转是抽搐来源之一
     float fw = float(fwd.get_width()), fh = float(fwd.get_height());
     int2 base = int2(floor(uv * float2(fw, fh)));
-    int2 offs[5] = { int2(0, 0), int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1) };
-    float2 cand[5];
+    int2 offs[9] = { int2(0, 0), int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1),
+                     int2(1, 1), int2(1, -1), int2(-1, 1), int2(-1, -1) };
+    float2 cand[11];
     float maxDev = 0.0;
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < 9; i++) {
         int2 cc = clamp(base + offs[i], int2(0), int2(int(fw) - 1, int(fh) - 1));
         float2 cuv = (float2(cc) + 0.5) / float2(fw, fh);
         float2 fc = fwd.sample(sn, cuv).xy * float2(scaleX, scaleY);
@@ -155,25 +170,55 @@ kernel void warp_blend(texture2d<float, access::sample> prevY [[texture(0)]],
         cand[i] = fc;
         maxDev = max(maxDev, length(fc - f));
     }
-    if (conf < 0.85 || maxDev > 1.5) {
-        // 第一遍只比亮度，选出错最小的候选；颜色只对赢家算一次。
-        // 触发阈值 2027-01-01 收紧（原 conf<0.999 几乎全屏触发，HDR 下是主要开销）
+    cand[9] = float2(0.0);   // 静止候选
+    cand[10] = -b;           // 反向流候选
+    if (conf < 0.85 || maxDev > 1.5 || photoErr > 0.06) {
         float bestErr = 1e9;
         int bestIdx = 0;
-        for (int i = 0; i < 5; i++) {
+        float errs[11];
+        for (int i = 0; i < 11; i++) {
             float2 fc = cand[i];
-            float2 u0 = uv - (t * fc) / float2(W, H);
-            float2 u1 = uv + ((1.0 - t) * fc) / float2(W, H);
+            float2 u0 = uv - (t * fc) / wh;
+            float2 u1 = uv + ((1.0 - t) * fc) / wh;
             float e = abs(prevY.sample(s, u0).r - curY.sample(s, u1).r);
+            e += abs(prevY.sample(s, u0 + float2(2.0, 0.0) / wh).r - curY.sample(s, u1 + float2(2.0, 0.0) / wh).r);
+            e += abs(prevY.sample(s, u0 - float2(2.0, 0.0) / wh).r - curY.sample(s, u1 - float2(2.0, 0.0) / wh).r);
+            e += abs(prevY.sample(s, u0 + float2(0.0, 2.0) / wh).r - curY.sample(s, u1 + float2(0.0, 2.0) / wh).r);
+            e += abs(prevY.sample(s, u0 - float2(0.0, 2.0) / wh).r - curY.sample(s, u1 - float2(0.0, 2.0) / wh).r);
+            e = e * 0.2 + 0.0007 * length(fc - f);
+            errs[i] = e;
             if (e < bestErr) { bestErr = e; bestIdx = i; }
         }
-        float2 fc = cand[bestIdx];
-        float2 u0 = uv - (t * fc) / float2(W, H);
-        float2 u1 = uv + ((1.0 - t) * fc) / float2(W, H);
-        float3 best = 0.5 * (flYUVToRGB(prevY.sample(s, u0).r, prevUV.sample(s, u0).rg) +
-                             flYUVToRGB(curY.sample(s, u1).r, curUV.sample(s, u1).rg));
+        // 软混合近优候选流：硬 argmin 逐相位翻转是边缘抽搐来源
+        float2 fc = float2(0.0);
+        float wsum = 0.0;
+        for (int i = 0; i < 11; i++) {
+            float wi = exp(-(errs[i] - bestErr) / 0.008);
+            fc += wi * cand[i];
+            wsum += wi;
+        }
+        fc /= max(wsum, 1e-6);
+        float2 u0 = uv - (t * fc) / wh;
+        float2 u1 = uv + ((1.0 - t) * fc) / wh;
+        float3 best = mix(flYUVToRGB(prevY.sample(s, u0).r, prevUV.sample(s, u0).rg),
+                          flYUVToRGB(curY.sample(s, u1).r, curUV.sample(s, u1).rg), t);
         float ok = 1.0 - clamp(bestErr / 0.08, 0.0, 1.0);
         rgb = mix(rgb, best, ok);
+        // 候选也救不了（真遮挡）→ 最近原帧：宁可轻微跳变，不要双影抽搐
+        float failW = smoothstep(0.12, 0.22, bestErr) * 0.85;
+        if (failW > 0.0) {
+            if (!needOrig) {
+                F0 = flYUVToRGB(y0, prevUV.sample(s, uv).rg);
+                F1 = flYUVToRGB(y1, curUV.sample(s, uv).rg);
+            }
+            rgb = mix(rgb, mix(F0, F1, smoothstep(0.35, 0.65, t)), failW);
+        }
+    }
+    // 静止保护最后压：只在 warp 可疑处（光度不一致/光流不连续）生效，
+    // 平滑纹理平移时同点差也小，无门控会把运动冻住
+    float staticGate = max(smoothstep(0.01, 0.03, photoErr), smoothstep(1.0, 2.5, maxDev));
+    if (staticW * staticGate > 0.01) {
+        rgb = mix(rgb, mix(F0, F1, t), staticW * staticGate * 0.95);
     }
     out.write(float4(rgb, 1.0), gid);
 }
@@ -242,14 +287,17 @@ kernel void warp_blend_p010(texture2d<float, access::sample> prevY [[texture(0)]
     float w = exp(-c / max(0.001, sigma));
     float conf = clamp((w - confMin) / max(0.0001, 1.0 - confMin), 0.0, 1.0);
 
-    // v4（同 8-bit 路径）：光流不连续 / 前后向不一致的像素 → 邻域 5 个光流候选里
-    // 选「prev-warp 与 cur-warp 亮度最一致」的那个。
+    // v4+鬼影修复（同 8-bit 路径）：光度不一致触发、零流/反向流候选、5 点块误差
+    float2 uv0C = uvC - (t * f) / wh;
+    float2 uv1C = uvC - ((1.0 - t) * b) / wh;
+    float photoErr = abs(prevY.sample(s, uv0C).r - curY.sample(s, uv1C).r);
     float fw = float(fwd.get_width()), fh = float(fwd.get_height());
     int2 base = int2(floor(uvC * float2(fw, fh)));
-    int2 offs[5] = { int2(0, 0), int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1) };
-    float2 cand[5];
+    int2 offs[9] = { int2(0, 0), int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1),
+                     int2(1, 1), int2(1, -1), int2(-1, 1), int2(-1, -1) };
+    float2 cand[11];
     float maxDev = 0.0;
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < 9; i++) {
         int2 cc = clamp(base + offs[i], int2(0), int2(int(fw) - 1, int(fh) - 1));
         float2 cuv = (float2(cc) + 0.5) / float2(fw, fh);
         float2 fc = fwd.sample(sn, cuv).xy * sc;
@@ -258,22 +306,39 @@ kernel void warp_blend_p010(texture2d<float, access::sample> prevY [[texture(0)]
         cand[i] = fc;
         maxDev = max(maxDev, length(fc - f));
     }
-    bool search = (conf < 0.85 || maxDev > 1.5);
-    // 候选选择按 2×2 组算一次（原逐像素重复 5 候选搜索，HDR 主要开销）
+    cand[9] = float2(0.0);
+    cand[10] = -b;
+    bool search = (conf < 0.85 || maxDev > 1.5 || photoErr > 0.06);
     float2 bestFC = f;
     float searchOk = 0.0;
+    float failW = 0.0;
     if (search) {
         float bestErr = 1e9;
         int bestIdx = 0;
-        for (int k = 0; k < 5; k++) {
+        float errs[11];
+        for (int k = 0; k < 11; k++) {
             float2 fc = cand[k];
             float2 w0 = uvC - (t * fc) / wh;
             float2 w1 = uvC + ((1.0 - t) * fc) / wh;
             float e = abs(prevY.sample(s, w0).r - curY.sample(s, w1).r);
+            e += abs(prevY.sample(s, w0 + float2(2.0, 0.0) / wh).r - curY.sample(s, w1 + float2(2.0, 0.0) / wh).r);
+            e += abs(prevY.sample(s, w0 - float2(2.0, 0.0) / wh).r - curY.sample(s, w1 - float2(2.0, 0.0) / wh).r);
+            e += abs(prevY.sample(s, w0 + float2(0.0, 2.0) / wh).r - curY.sample(s, w1 + float2(0.0, 2.0) / wh).r);
+            e += abs(prevY.sample(s, w0 - float2(0.0, 2.0) / wh).r - curY.sample(s, w1 - float2(0.0, 2.0) / wh).r);
+            e = e * 0.2 + 0.0007 * length(fc - f);
+            errs[k] = e;
             if (e < bestErr) { bestErr = e; bestIdx = k; }
         }
-        bestFC = cand[bestIdx];
-        searchOk = 1.0 - clamp(bestErr * 1023.0 / 20.0, 0.0, 1.0);
+        float2 softFC = float2(0.0);
+        float wsum = 0.0;
+        for (int k = 0; k < 11; k++) {
+            float wi = exp(-(errs[k] - bestErr) / 0.008);
+            softFC += wi * cand[k];
+            wsum += wi;
+        }
+        bestFC = softFC / max(wsum, 1e-6);
+        searchOk = 1.0 - clamp(bestErr / 0.08, 0.0, 1.0);
+        failW = smoothstep(0.12, 0.22, bestErr) * 0.85;
     }
 
     float3 acc = float3(0.0);
@@ -286,18 +351,30 @@ kernel void warp_blend_p010(texture2d<float, access::sample> prevY [[texture(0)]
             float2 uv1 = uv - ((1.0 - t) * b) / wh;
             float3 A = flYUV10ToRGB(prevY.sample(s, uv0).r * 1023.0, prevUV.sample(s, uv0).rg * 1023.0);
             float3 B = flYUV10ToRGB(curY.sample(s, uv1).r * 1023.0, curUV.sample(s, uv1).rg * 1023.0);
-            float3 rgb = 0.5 * (A + B);
-            if (conf < 0.98) {
-                float3 F0 = flYUV10ToRGB(prevY.sample(s, uv).r * 1023.0, prevUV.sample(s, uv).rg * 1023.0);
-                float3 F1 = flYUV10ToRGB(curY.sample(s, uv).r * 1023.0, curUV.sample(s, uv).rg * 1023.0);
-                rgb = mix(mix(F0, F1, t), rgb, conf);
+            float3 rgb = mix(A, B, t);
+            float y0 = prevY.sample(s, uv).r;
+            float y1 = curY.sample(s, uv).r;
+            float staticW = 1.0 - smoothstep(0.004, 0.018, abs(y0 - y1));
+            bool needOrig = (conf < 0.98) || (staticW > 0.01) || (photoErr > 0.06) || (failW > 0.0);
+            float3 F0 = float3(0.0), F1 = float3(0.0);
+            if (needOrig) {
+                F0 = flYUV10ToRGB(y0 * 1023.0, prevUV.sample(s, uv).rg * 1023.0);
+                F1 = flYUV10ToRGB(y1 * 1023.0, curUV.sample(s, uv).rg * 1023.0);
+                rgb = mix(mix(F0, F1, smoothstep(0.35, 0.65, t)), rgb, conf);
             }
             if (search && searchOk > 0.0) {
                 float2 w0 = uv - (t * bestFC) / wh;
                 float2 w1 = uv + ((1.0 - t) * bestFC) / wh;
-                float3 best = 0.5 * (flYUV10ToRGB(prevY.sample(s, w0).r * 1023.0, prevUV.sample(s, w0).rg * 1023.0) +
-                                     flYUV10ToRGB(curY.sample(s, w1).r * 1023.0, curUV.sample(s, w1).rg * 1023.0));
+                float3 best = mix(flYUV10ToRGB(prevY.sample(s, w0).r * 1023.0, prevUV.sample(s, w0).rg * 1023.0),
+                                  flYUV10ToRGB(curY.sample(s, w1).r * 1023.0, curUV.sample(s, w1).rg * 1023.0), t);
                 rgb = mix(rgb, best, searchOk);
+            }
+            if (failW > 0.0) {
+                rgb = mix(rgb, mix(F0, F1, smoothstep(0.35, 0.65, t)), failW);
+            }
+            float staticGate = max(smoothstep(0.01, 0.03, photoErr), smoothstep(1.0, 2.5, maxDev));
+            if (staticW * staticGate > 0.01) {
+                rgb = mix(rgb, mix(F0, F1, t), staticW * staticGate * 0.95);
             }
             acc += rgb;
             // Y（BT.2020 有限范围）
