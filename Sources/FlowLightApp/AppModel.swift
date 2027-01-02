@@ -174,6 +174,22 @@ final class AppModel: ObservableObject {
     @Published var cropLabel: String = "不裁剪"
     var onCropMode: ((String) -> Void)?
     var onHideCursor: ((Bool) -> Void)?
+    /// 音频混音：源音量 / 麦克风开关·音量·监听延迟·降噪（滑杆实时生效）
+    @Published var sourceVolume: Double = 1.0 { didSet { if !suppress { onAudioMixParams?() } } }
+    @Published var micEnabled: Bool = false { didSet { if !suppress { onAudioMixParams?() } } }
+    @Published var micVolume: Double = 0.8 { didSet { if !suppress { onAudioMixParams?() } } }
+    @Published var micMonitorDelayMs: Int = 30 { didSet { if !suppress { onAudioMixParams?() } } }
+    @Published var micDenoiseEnabled: Bool = false { didSet { if !suppress { onAudioMixParams?() } } }
+    @Published var micDenoiseStrength: Double = 0.5 { didSet { if !suppress { onAudioMixParams?() } } }
+    @Published var micStatus: String = ""
+    var onAudioMixParams: (() -> Void)?
+    var audioMix: AudioMixSettings {
+        var m = AudioMixSettings()
+        m.sourceVolume = sourceVolume; m.micEnabled = micEnabled; m.micVolume = micVolume
+        m.micMonitorDelayMs = micMonitorDelayMs
+        m.micDenoiseEnabled = micDenoiseEnabled; m.micDenoiseStrength = micDenoiseStrength
+        return m.clamped
+    }
 
     /// 程序化赋值时不触发回调。
     var suppress = false

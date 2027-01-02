@@ -28,7 +28,16 @@ final class PipelineCoordinator {
     private var recordingStart: Double = 0
     private var audio: AudioPipeline?
     private var audioCapture: AudioCaptureService?
+    private var micCapture: AudioCaptureService?
     var audioEnabled = true
+    /// 混音参数（源音量/麦克风/监听延迟/降噪），设置页改动实时生效
+    private(set) var audioMix = AudioMixSettings()
+    private let micDSP = AudioDSP()
+    private let micMixBuffer = MicMixBuffer()
+    /// 麦克风状态行（设置页显示：设备名/不可用原因）
+    private(set) var micStatus: String = ""
+    var onMicStatusChanged: ((String) -> Void)?
+    private var sourceAudioDeviceID: String?
 
     // FR-05 插帧模式；FR-06 降级
     enum InterpolationMode: String { case auto, adaptive, off, x2, x3, x4 }
@@ -208,6 +217,9 @@ final class PipelineCoordinator {
         scheduler = nil
         audioCapture?.stop()
         audioCapture = nil
+        micCapture?.stop()
+        micCapture = nil
+        micMixBuffer.clear()
         audio?.stop()
         audio = nil
     }
@@ -216,30 +228,112 @@ final class PipelineCoordinator {
 
     private func startAudio(videoDelay: Double) {
         guard audioEnabled else { return }
-        guard AudioCaptureService.discoverAudioDevice() != nil else { return }   // 无音频输入设备 → 静默跳过
         currentVideoDelay = videoDelay
+        // 源音频只属于采集卡源：窗口/屏幕/测试源没有系统音频可采，
+        // 旧版拿内置麦当源音频延迟播放（自己听自己回声）；现在麦克风归混音路。
+        let sourceDev = currentSourceKind == .uvc ? AudioCaptureService.discoverAudioDevice() : nil
+        sourceAudioDeviceID = sourceDev?.uniqueID
+        // 无源设备但开麦克风也要起引擎（只听/只录麦克风）；都没有才静默跳过
+        guard sourceDev != nil || audioMix.micEnabled else { return }
         guard let pipe = AudioPipeline(clock: AVSyncClock(videoDelay: videoDelay, userOffsetMs: audioOffsetMs, targetBuffer: 0.04)) else { return }
+        pipe.configureMix(audioMix)
         do { try pipe.start() } catch {
             NSLog("FlowLight: audio engine start failed \(error)")
             return
         }
-        let cap = AudioCaptureService()
+        audio = pipe
+        if let sourceDev {
+            let cap = AudioCaptureService(device: sourceDev)
+            cap.onSamples = { [weak self, weak pipe] samples, host in
+                guard let self else { return }
+                pipe?.push(samples)
+                // 录制/回溯吃混音后音频：源×音量 + 麦克风×音量（按采集时刻对齐，
+                // 监听延迟不进录制）；无麦时就是源×音量软限幅
+                let mixed: [Float]
+                if self.audioMix.micEnabled {
+                    let mic = self.micMixBuffer.pull(frames: samples.count / 2)
+                    mixed = AudioDSP.mix(samples, gainA: self.audioMix.sourceVolume,
+                                         mic, gainB: self.audioMix.micVolume)
+                } else {
+                    mixed = samples.map { AudioDSP.softClip($0 * Float(self.audioMix.sourceVolume)) }
+                }
+                self.recorder?.appendAudio(mixed, hostTime: host)
+                self.replayBuffer.appendAudio(mixed, hostTime: host)
+            }
+            do {
+                try cap.start()
+                audioCapture = cap
+            } catch {
+                NSLog("FlowLight: audio capture unavailable: \(error)")
+            }
+        }
+        startMicCapture(sourceDeviceID: sourceDev?.uniqueID)
+        NSLog("FlowLight: audio on（videoDelay %.1fms, mic %@）", videoDelay * 1000,
+              audioMix.micEnabled ? "on" : "off")
+    }
+
+    /// 麦克风混音路：与源音频不同设备才开（同一支麦不能双份叠加）。
+    private func startMicCapture(sourceDeviceID: String?) {
+        micCapture?.stop(); micCapture = nil
+        guard audioEnabled, audioMix.micEnabled, let pipe = audio else {
+            setMicStatus(audioMix.micEnabled ? "" : "")
+            return
+        }
+        guard let micDev = AudioCaptureService.discoverMicDevice(excluding: sourceDeviceID) else {
+            setMicStatus(sourceDeviceID == nil
+                ? "没有检测到麦克风设备，混音未开"
+                : "没有独立麦克风设备（源音频已占用唯一输入），混音未开")
+            NSLog("FlowLight: mic mix unavailable, no separate device")
+            return
+        }
+        let cap = AudioCaptureService(device: micDev)
         cap.onSamples = { [weak self, weak pipe] samples, host in
-            pipe?.push(samples)
-            // P1-3：音频 PTS 用采集时刻对齐视频时间轴（不再从 0 开始数样本）
-            self?.recorder?.appendAudio(samples, hostTime: host)
-            self?.replayBuffer.appendAudio(samples, hostTime: host)
+            guard let self else { return }
+            var mic = samples
+            if self.audioMix.micDenoiseEnabled {
+                mic = self.micDSP.denoiseMic(mic, strength: self.audioMix.micDenoiseStrength)
+            }
+            pipe?.pushMic(mic)
+            if self.audioCapture != nil {
+                // 有源音频：攒进混音缓冲，由源回调按块取（时间轴以源为准）
+                self.micMixBuffer.push(mic)
+            } else {
+                // 无源音频：麦克风直接进录制/回溯
+                let gained = mic.map { AudioDSP.softClip($0 * Float(self.audioMix.micVolume)) }
+                self.recorder?.appendAudio(gained, hostTime: host)
+                self.replayBuffer.appendAudio(gained, hostTime: host)
+            }
         }
         do {
             try cap.start()
+            micCapture = cap
+            setMicStatus("麦克风：\(micDev.localizedName)")
+            NSLog("FlowLight: mic mix on (%@)", micDev.localizedName)
         } catch {
-            NSLog("FlowLight: audio capture unavailable: \(error)")
-            pipe.stop()
-            return
+            setMicStatus("麦克风不可用：\(error)")
+            NSLog("FlowLight: mic capture unavailable: \(error)")
         }
-        audio = pipe
-        audioCapture = cap
-        NSLog("FlowLight: audio on（videoDelay %.1fms）", videoDelay * 1000)
+    }
+
+    private func setMicStatus(_ text: String) {
+        micStatus = text
+        if !text.isEmpty { ScreenPermissionDiagnostics.log("micMix \(text)") }
+        DispatchQueue.main.async { [weak self] in self?.onMicStatusChanged?(text) }
+    }
+
+    /// 混音参数变更：音量/延迟/降噪实时生效；麦克风开关变化才启停采集。
+    func setAudioMix(_ m: AudioMixSettings) {
+        let old = audioMix
+        audioMix = m.clamped
+        audio?.configureMix(audioMix)
+        if old.micEnabled != audioMix.micEnabled {
+            if audio == nil, audioEnabled, scheduler != nil {
+                // 管线未启动时只存参数，setupPipeline 会按新参数起音频（防重复起引擎）
+                startAudio(videoDelay: currentVideoDelay)
+            } else {
+                startMicCapture(sourceDeviceID: sourceAudioDeviceID)
+            }
+        }
     }
 
     // MARK: - 管线
@@ -562,6 +656,19 @@ final class PipelineCoordinator {
             }
         }
         return f
+    }
+
+    /// 启用音频开关实时生效（旧版要等下次选源才生效）。
+    func setAudioEnabled(_ on: Bool) {
+        audioEnabled = on
+        if on {
+            if audio == nil, scheduler != nil { startAudio(videoDelay: currentVideoDelay) }
+        } else {
+            audioCapture?.stop(); audioCapture = nil
+            micCapture?.stop(); micCapture = nil
+            micMixBuffer.clear()
+            audio?.stop(); audio = nil
+        }
     }
 
     func setAudioOffset(_ ms: Double) {

@@ -12,8 +12,12 @@ public final class AudioCaptureService: NSObject, AVCaptureAudioDataOutputSample
     private let session = AVCaptureSession()
     private let output = AVCaptureAudioDataOutput()
     private let queue = DispatchQueue(label: "flowlight.audio.capture", qos: .userInteractive)
+    /// 指定采集的设备（nil = 自动：源音频优先外接采集卡）。混音时源/麦各一个实例。
+    private let device: AVCaptureDevice?
+    public private(set) var deviceName: String = ""
 
-    public override init() { super.init() }
+    public override init() { self.device = nil; super.init() }
+    public init(device: AVCaptureDevice) { self.device = device; super.init() }
 
     public static func discoverAudioDevice() -> AVCaptureDevice? {
         let types: [AVCaptureDevice.DeviceType] = [.external, .builtInMicrophone]
@@ -21,11 +25,21 @@ public final class AudioCaptureService: NSObject, AVCaptureAudioDataOutputSample
         return s.devices.first { $0.deviceType == .external } ?? s.devices.first
     }
 
+    /// 麦克风设备：内置麦优先，其次非源设备的外接；与源音频同一设备时返回 nil
+    /// （同一支麦克风不能既当源音频又当混音麦，会双份叠加）。
+    public static func discoverMicDevice(excluding sourceID: String?) -> AVCaptureDevice? {
+        let types: [AVCaptureDevice.DeviceType] = [.builtInMicrophone, .external]
+        let s = AVCaptureDevice.DiscoverySession(deviceTypes: types, mediaType: .audio, position: .unspecified)
+        let candidates = s.devices.filter { $0.uniqueID != sourceID }
+        return candidates.first { $0.deviceType == .builtInMicrophone } ?? candidates.first
+    }
+
     public func start() throws {
         let status = AVCaptureDevice.authorizationStatus(for: .audio)
         if status == .notDetermined { AVCaptureDevice.requestAccess(for: .audio) { _ in } }
         guard status == .authorized else { throw FLError.permissionDenied("麦克风") }
-        guard let dev = Self.discoverAudioDevice() else { throw FLError.audioFailed("没有音频输入设备") }
+        guard let dev = device ?? Self.discoverAudioDevice() else { throw FLError.audioFailed("没有音频输入设备") }
+        deviceName = dev.localizedName
         let input = try AVCaptureDeviceInput(device: dev)
 
         session.beginConfiguration()

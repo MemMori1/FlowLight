@@ -190,12 +190,40 @@ struct SettingsView: View {
 
     private var audioTab: some View {
         grouped {
-            Section("音频") {
+            Section("源音频") {
                 Toggle("启用音频", isOn: $model.audioEnabled)
                     .toggleStyle(.switch).controlSize(.mini)
-                Stepper("偏移 \(model.audioOffset) ms", value: $model.audioOffset,
+                sliderRow("源音量", $model.sourceVolume, 0...1.5, 0.05,
+                          "\(Int((model.sourceVolume * 100).rounded()))%")
+                    .disabled(!model.audioEnabled)
+                Stepper("音画偏移 \(model.audioOffset) ms", value: $model.audioOffset,
                         in: -200...200, step: 20)
-                Text("插帧带来的延迟会自动同步音频；偏移用来微调音画对齐。")
+                    .disabled(!model.audioEnabled)
+                Text("插帧带来的延迟会自动同步音频；偏移用来微调音画对齐。音量同时作用于监听和录制/回溯。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Section("麦克风混音") {
+                Toggle("混入麦克风", isOn: $model.micEnabled)
+                    .toggleStyle(.switch).controlSize(.mini)
+                    .disabled(!model.audioEnabled)
+                sliderRow("麦克风音量", $model.micVolume, 0...1.5, 0.05,
+                          "\(Int((model.micVolume * 100).rounded()))%")
+                    .disabled(!model.audioEnabled || !model.micEnabled)
+                sliderRow("监听延迟", Binding(
+                    get: { Double(model.micMonitorDelayMs) },
+                    set: { model.micMonitorDelayMs = Int($0) }),
+                    0...300, 10, "\(model.micMonitorDelayMs) ms")
+                    .disabled(!model.audioEnabled || !model.micEnabled)
+                Toggle("麦克风降噪", isOn: $model.micDenoiseEnabled)
+                    .toggleStyle(.switch).controlSize(.mini)
+                    .disabled(!model.audioEnabled || !model.micEnabled)
+                sliderRow("降噪强度", $model.micDenoiseStrength, 0...1, 0.05,
+                          String(format: "%.2f", model.micDenoiseStrength))
+                    .disabled(!model.audioEnabled || !model.micEnabled || !model.micDenoiseEnabled)
+                if model.micEnabled, !model.micStatus.isEmpty {
+                    Text(model.micStatus).font(.caption).foregroundStyle(.secondary)
+                }
+                Text("麦克风混进监听和录制/回溯，解说游戏、录教程用。监听延迟只影响耳机里听到的自己（太小可能啸叫，建议戴耳机），录制里麦克风按采集时刻对齐不受影响。降噪是噪声门压底噪，不是神经网络模型。混音随配置文件按源保存。")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }

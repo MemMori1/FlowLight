@@ -61,7 +61,38 @@ public struct AudioSettings: Codable, Sendable, Equatable {
     public var enabled: Bool = true
     public var offsetMs: Int = 0
     public var bufferMs: Int = 40
+    /// 混音：源音量 / 麦克风开关·音量·监听延迟·降噪（监听与录制共用音量）
+    public var sourceVolume: Double = 1.0
+    public var micEnabled: Bool = false
+    public var micVolume: Double = 0.8
+    public var micMonitorDelayMs: Int = 30
+    public var micDenoiseEnabled: Bool = false
+    public var micDenoiseStrength: Double = 0.5
     public init() {}
+    public var mix: AudioMixSettings {
+        var m = AudioMixSettings()
+        m.sourceVolume = sourceVolume; m.micEnabled = micEnabled; m.micVolume = micVolume
+        m.micMonitorDelayMs = micMonitorDelayMs
+        m.micDenoiseEnabled = micDenoiseEnabled; m.micDenoiseStrength = micDenoiseStrength
+        return m.clamped
+    }
+    // 逐字段 decodeIfPresent：旧 settings.json 无混音字段，用默认不丢整份设置
+    private enum CodingKeys: String, CodingKey {
+        case enabled, offsetMs, bufferMs, sourceVolume, micEnabled, micVolume,
+             micMonitorDelayMs, micDenoiseEnabled, micDenoiseStrength
+    }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        offsetMs = try c.decodeIfPresent(Int.self, forKey: .offsetMs) ?? 0
+        bufferMs = try c.decodeIfPresent(Int.self, forKey: .bufferMs) ?? 40
+        sourceVolume = try c.decodeIfPresent(Double.self, forKey: .sourceVolume) ?? 1.0
+        micEnabled = try c.decodeIfPresent(Bool.self, forKey: .micEnabled) ?? false
+        micVolume = try c.decodeIfPresent(Double.self, forKey: .micVolume) ?? 0.8
+        micMonitorDelayMs = try c.decodeIfPresent(Int.self, forKey: .micMonitorDelayMs) ?? 30
+        micDenoiseEnabled = try c.decodeIfPresent(Bool.self, forKey: .micDenoiseEnabled) ?? false
+        micDenoiseStrength = try c.decodeIfPresent(Double.self, forKey: .micDenoiseStrength) ?? 0.5
+    }
 }
 
 public struct RecordingSettings: Codable, Sendable, Equatable {
@@ -189,10 +220,19 @@ public struct SourceProfile: Codable, Sendable, Equatable {
     /// 裁剪模式（CropMode.rawValue）与隐藏光标，随源保存套用
     public var cropMode: String = "off"
     public var hideCursor: Bool = true
+    /// 音频混音随源保存（游戏源开麦解说、电影源关麦只听源）
+    public var audioSourceVolume: Double = 1.0
+    public var micEnabled: Bool = false
+    public var micVolume: Double = 0.8
+    public var micMonitorDelayMs: Int = 30
+    public var micDenoiseEnabled: Bool = false
+    public var micDenoiseStrength: Double = 0.5
     public init() {}
     private enum CodingKeys: String, CodingKey {
         case name, interpolationMode, metalFX, toneMapHDR, hdrWhiteNits, hdrPeakNits,
-             hdrExposure, codec, recordSource, audioOffsetMs, filters, cropMode, hideCursor
+             hdrExposure, codec, recordSource, audioOffsetMs, filters, cropMode, hideCursor,
+             audioSourceVolume, micEnabled, micVolume, micMonitorDelayMs,
+             micDenoiseEnabled, micDenoiseStrength
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -209,6 +249,12 @@ public struct SourceProfile: Codable, Sendable, Equatable {
         filters = try c.decodeIfPresent(FilterSettings.self, forKey: .filters) ?? FilterSettings()
         cropMode = try c.decodeIfPresent(String.self, forKey: .cropMode) ?? "off"
         hideCursor = try c.decodeIfPresent(Bool.self, forKey: .hideCursor) ?? true
+        audioSourceVolume = try c.decodeIfPresent(Double.self, forKey: .audioSourceVolume) ?? 1.0
+        micEnabled = try c.decodeIfPresent(Bool.self, forKey: .micEnabled) ?? false
+        micVolume = try c.decodeIfPresent(Double.self, forKey: .micVolume) ?? 0.8
+        micMonitorDelayMs = try c.decodeIfPresent(Int.self, forKey: .micMonitorDelayMs) ?? 30
+        micDenoiseEnabled = try c.decodeIfPresent(Bool.self, forKey: .micDenoiseEnabled) ?? false
+        micDenoiseStrength = try c.decodeIfPresent(Double.self, forKey: .micDenoiseStrength) ?? 0.5
     }
     /// 配置文件键：窗口源按应用名（同应用不同窗口共用一套），其余按源 id。
     public static func key(sourceID: String, appName: String?) -> String {

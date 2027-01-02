@@ -112,6 +112,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             model.profileAutoApply = settings.profileAutoApply
             model.cropMode = settings.cropMode.rawValue
             model.hideCursor = settings.hideCursor
+            model.sourceVolume = settings.audio.sourceVolume
+            model.micEnabled = settings.audio.micEnabled
+            model.micVolume = settings.audio.micVolume
+            model.micMonitorDelayMs = settings.audio.micMonitorDelayMs
+            model.micDenoiseEnabled = settings.audio.micDenoiseEnabled
+            model.micDenoiseStrength = settings.audio.micDenoiseStrength
             model.globalHotkeysEnabled = settings.shortcuts.globalEnabled
             model.hotkeyBindings = self.settings.shortcuts.bindings
             model.appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? model.appVersion
@@ -153,6 +159,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             model.setWithoutCallbacks { model.hideCursor = raw != "0" }
             NSLog("FlowLight: FL_HIDE_CURSOR=%@（冒烟覆盖）", raw)
         }
+        // 冒烟覆盖：FL_AUDIO_MIX=src:0.8,mic:1,micvol:0.6,delay:50,denoise:0.5（不落盘）
+        if let raw = env0["FL_AUDIO_MIX"] {
+            model.setWithoutCallbacks {
+                for part in raw.split(separator: ",") {
+                    let kv = part.split(separator: ":")
+                    guard kv.count == 2, let v = Double(kv[1]) else { continue }
+                    switch kv[0] {
+                    case "src": model.sourceVolume = v
+                    case "mic": model.micEnabled = v != 0
+                    case "micvol": model.micVolume = v
+                    case "delay": model.micMonitorDelayMs = Int(v)
+                    case "denoise": model.micDenoiseEnabled = true; model.micDenoiseStrength = v
+                    default: break
+                    }
+                }
+            }
+            NSLog("FlowLight: FL_AUDIO_MIX=%@（冒烟覆盖）", raw)
+        }
         wireModel()
 
         window.makeKeyAndOrderFront(nil)
@@ -167,6 +191,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         coordinator.replaySeconds = settings.recording.replaySeconds
         coordinator.hideCursor = model.hideCursor
         coordinator.cropMode = CropMode(rawValue: model.cropMode) ?? .off
+        coordinator.setAudioMix(model.audioMix)
+        coordinator.onMicStatusChanged = { [weak self] text in self?.model.micStatus = text }
         coordinator.onCropRectChanged = { [weak self] rect in
             guard let self else { return }
             preview.cropRect = rect
@@ -322,8 +348,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.saveSettings()
         }
         model.onAudioEnabled = { [weak self] on in
-            self?.coordinator.audioEnabled = on
+            self?.coordinator.setAudioEnabled(on)
             self?.saveSettings()
+        }
+        model.onAudioMixParams = { [weak self] in
+            guard let self else { return }
+            coordinator.setAudioMix(model.audioMix)
+            saveSettings()
         }
         model.onRecordBitrate = { [weak self] v in
             self?.coordinator.recordingBitrateMbps = v
@@ -439,6 +470,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         prof.filters.denoiseStrength = model.denoiseStrength
         prof.cropMode = model.cropMode
         prof.hideCursor = model.hideCursor
+        prof.audioSourceVolume = model.sourceVolume
+        prof.micEnabled = model.micEnabled
+        prof.micVolume = model.micVolume
+        prof.micMonitorDelayMs = model.micMonitorDelayMs
+        prof.micDenoiseEnabled = model.micDenoiseEnabled
+        prof.micDenoiseStrength = model.micDenoiseStrength
         return prof
     }
 
@@ -457,6 +494,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
               ProcessInfo.processInfo.environment["FL_INTERP"] == nil,
               ProcessInfo.processInfo.environment["FL_CROP"] == nil,
               ProcessInfo.processInfo.environment["FL_HIDE_CURSOR"] == nil,
+              ProcessInfo.processInfo.environment["FL_AUDIO_MIX"] == nil,
               let key = profileKeyBySourceID[selectedSourceID],
               settings.sourceProfiles[key] != nil else { return }
         let name = profileNameBySourceID[selectedSourceID] ?? settings.sourceProfiles[key]?.name ?? key
@@ -495,6 +533,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if model.codec != prof.codec { model.codec = prof.codec }
         if model.recordSource != prof.recordSource { model.recordSource = prof.recordSource }
         if model.audioOffset != prof.audioOffsetMs { model.audioOffset = prof.audioOffsetMs }
+        model.setWithoutCallbacks {
+            model.sourceVolume = prof.audioSourceVolume
+            model.micEnabled = prof.micEnabled
+            model.micVolume = prof.micVolume
+            model.micMonitorDelayMs = prof.micMonitorDelayMs
+            model.micDenoiseEnabled = prof.micDenoiseEnabled
+            model.micDenoiseStrength = prof.micDenoiseStrength
+        }
+        coordinator.setAudioMix(model.audioMix)
         saveSettings()
         NSLog("FlowLight: 套用配置文件 %@ 插帧=%@", prof.name, prof.interpolationMode)
     }
@@ -888,6 +935,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         settings.hdr.exposure = model.hdrExposure
         settings.preferHDR = model.preferHDR
         settings.audio.enabled = model.audioEnabled
+        if ProcessInfo.processInfo.environment["FL_AUDIO_MIX"] == nil {
+            settings.audio.sourceVolume = model.sourceVolume
+            settings.audio.micEnabled = model.micEnabled
+            settings.audio.micVolume = model.micVolume
+            settings.audio.micMonitorDelayMs = model.micMonitorDelayMs
+            settings.audio.micDenoiseEnabled = model.micDenoiseEnabled
+            settings.audio.micDenoiseStrength = model.micDenoiseStrength
+        }
         settings.recording.bitrateMbps = model.recordBitrate
         if ProcessInfo.processInfo.environment["FL_REPLAY"] == nil {
             settings.recording.replayEnabled = model.replayEnabled
