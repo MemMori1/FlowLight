@@ -784,6 +784,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         if model.cropLabel != coordinator.cropLabel { model.cropLabel = coordinator.cropLabel }
         model.hdrChain = preview.hdrChainLabel
+        coordinator.fullscreenForDiagnostics = model.isFullscreen
+        coordinator.chromeVisibleForDiagnostics = model.chromeVisible
         ticks += 1
         if ticks % 2 == 0 { coordinator.watchdogTick() }   // FR-06 每秒一次
         // 窗口列表刷新：已授权每 20 秒（新开的软件窗口自动出现）；未授权每 2 秒，授权后自动出现

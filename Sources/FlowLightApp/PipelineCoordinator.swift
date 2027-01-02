@@ -70,6 +70,17 @@ final class PipelineCoordinator {
     private var lastLogPresented: UInt64 = 0
     private var lastLogDropped: UInt64 = 0
     private var lastLogUnique: UInt64 = 0
+    // 帧率突降事件诊断（1 秒采样 → diagnostics.log，见 FrameDropEventDetector）
+    var fullscreenForDiagnostics = false
+    var chromeVisibleForDiagnostics = true
+    private var dropDetector = FrameDropEventDetector()
+    private var lastDiagAt: Double = 0
+    private var lastDiagPresented: UInt64 = 0
+    private var lastDiagUnique: UInt64 = 0
+    private var lastDiagDropped: UInt64 = 0
+    private var lastDiagHead: UInt64 = 0
+    private var lastDiagSkipped: UInt64 = 0
+    private var lastDiagStale: UInt64 = 0
 
     // FR-14 设备档案 / 插帧参数；FR-21 录制源
     var formatPreference: ((String) -> String?)?
@@ -450,6 +461,8 @@ final class PipelineCoordinator {
         NSLog("FlowLight: pipeline \(sourceLabel) | \(modeLabel) | \(planLabel) | display \(Int(displayHz))Hz")
         ScreenPermissionDiagnostics.log(
             "pipeline src=\(sourceLabel) mode=\(modeLabel) plan=\(planLabel) degrade=\(degradeLevel) delayMs=\(Int(sched.delay * 1000))")
+        PersistentDiagnosticsLog.log(
+            "pipeline src=\(sourceLabel) mode=\(modeLabel) plan=\(planLabel) degrade=\(degradeLevel) delayMs=\(Int(sched.delay * 1000)) engine=\(interpEngine) fullscreen=\(fullscreenForDiagnostics)")
         startAudio(videoDelay: sched.delay)
         applyReplayConfig()
     }
@@ -703,6 +716,50 @@ final class PipelineCoordinator {
         let now = MonotonicClock.now()
         if s.presented < lastLogPresented || s.droppedLate < lastLogDropped {
             lastStatsLogAt = 0   // 管线重启计数清零，重置统计基线防 UInt64 下溢
+            lastDiagAt = 0
+        }
+        // 帧率突降事件：1 秒采样，突降自动落 diagnostics.log（入/出/p50/降级/源状态）
+        if lastDiagAt > 0, now - lastDiagAt >= 0.9 {
+            let dt = now - lastDiagAt
+            let uniqueNow = s.submitted - s.duplicates
+            let inFPS = Double(uniqueNow >= lastDiagUnique ? uniqueNow - lastDiagUnique : 0) / dt
+            let outFPS = Double(s.presented >= lastDiagPresented ? s.presented - lastDiagPresented : 0) / dt
+            let dDrop = s.droppedLate >= lastDiagDropped ? s.droppedLate - lastDiagDropped : 0
+            let sample = FrameDropEventDetector.Sample(
+                inFPS: inFPS, outFPS: outFPS,
+                targetFPS: currentPlanTargetFPS,
+                sourceFPS: currentPlanSourceFPS,
+                droppedDelta: dDrop,
+                secondsSinceStart: now - startTime)
+            if let reason = dropDetector.evaluate(sample, now: now) {
+                PersistentDiagnosticsLog.log(String(
+                    format: "frame-drop reason=%@ in=%.1f out=%.1f target=%.1f sourceFPS=%.3f detectedFPS=%.3f p50=%.1f p99=%.1f degrade=%d droppedDelta=%llu headDelta=%llu skippedDelta=%llu staleDelta=%llu queued=%d dup=%llu cut=%llu fullscreen=%@ chrome=%@ src=%@ mode=%@ plan=%@",
+                    reason.rawValue, inFPS, outFPS, currentPlanTargetFPS,
+                    currentPlanSourceFPS, s.detectedSourceFPS,
+                    s.interpP50Ms, s.interpP99Ms, degradeLevel, dDrop,
+                    s.droppedHead >= lastDiagHead ? s.droppedHead - lastDiagHead : 0,
+                    s.skippedBacklog >= lastDiagSkipped ? s.skippedBacklog - lastDiagSkipped : 0,
+                    s.staleSkipped >= lastDiagStale ? s.staleSkipped - lastDiagStale : 0,
+                    s.queued, s.duplicates, s.sceneCuts,
+                    fullscreenForDiagnostics ? "yes" : "no",
+                    chromeVisibleForDiagnostics ? "visible" : "hidden",
+                    sourceLabel, modeLabel, planLabel))
+            }
+            lastDiagAt = now
+            lastDiagPresented = s.presented
+            lastDiagUnique = uniqueNow
+            lastDiagDropped = s.droppedLate
+            lastDiagHead = s.droppedHead
+            lastDiagSkipped = s.skippedBacklog
+            lastDiagStale = s.staleSkipped
+        } else if lastDiagAt == 0 {
+            lastDiagAt = now
+            lastDiagPresented = s.presented
+            lastDiagUnique = s.submitted - s.duplicates
+            lastDiagDropped = s.droppedLate
+            lastDiagHead = s.droppedHead
+            lastDiagSkipped = s.skippedBacklog
+            lastDiagStale = s.staleSkipped
         }
         if now - lastStatsLogAt >= 10, lastStatsLogAt > 0 {
             let dt = now - lastStatsLogAt
@@ -716,6 +773,17 @@ final class PipelineCoordinator {
                 s.skippedBacklog, s.staleSkipped, s.expiredRequests,
                 s.duplicates, s.sceneCuts, s.interpP50Ms, s.interpP99Ms,
                 degradeLevel, planLabel))
+            PersistentDiagnosticsLog.log(String(
+                format: "stats in=%.1f out=%.1f target=%.1f dropped=%llu(+%llu trim=%llu head=%llu fail=%llu) skipped=%llu stale=%llu expired=%llu dup=%llu cut=%llu p50=%.1f p99=%.1f degrade=%d fullscreen=%@ src=%@ mode=%@ plan=%@",
+                Double(unique - lastLogUnique) / dt,
+                Double(s.presented - lastLogPresented) / dt,
+                currentPlanTargetFPS,
+                s.droppedLate, s.droppedLate - lastLogDropped,
+                s.droppedTrim, s.droppedHead, s.droppedFailure,
+                s.skippedBacklog, s.staleSkipped, s.expiredRequests,
+                s.duplicates, s.sceneCuts, s.interpP50Ms, s.interpP99Ms,
+                degradeLevel, fullscreenForDiagnostics ? "yes" : "no",
+                sourceLabel, modeLabel, planLabel))
             lastLogPresented = s.presented
             lastLogDropped = s.droppedLate
             lastLogUnique = unique
@@ -735,6 +803,8 @@ final class PipelineCoordinator {
                   s.detectedSourceFPS, currentPlanSourceFPS)
             ScreenPermissionDiagnostics.log(
                 "rateReplan detected=\(s.detectedSourceFPS) plan=\(currentPlanSourceFPS)")
+            PersistentDiagnosticsLog.log(
+                "rateReplan detected=\(s.detectedSourceFPS) plan=\(currentPlanSourceFPS) src=\(sourceLabel)")
             detectedSourceFPS = s.detectedSourceFPS
             lastRateReplanAt = now
             watchdogRestart = true   // 保留 degradeLevel 与 detectedSourceFPS
@@ -759,6 +829,7 @@ final class PipelineCoordinator {
             watchdogRestart = true
             NSLog("FlowLight: watchdog → 自动恢复到 level %d", degradeLevel)
             ScreenPermissionDiagnostics.log("watchdog recover level=\(degradeLevel)")
+            PersistentDiagnosticsLog.log("watchdog recover level=\(degradeLevel) src=\(sourceLabel) plan=\(planLabel)")
             restartAction?()
             return
         }
@@ -775,6 +846,8 @@ final class PipelineCoordinator {
             NSLog("FlowLight: watchdog → 降级到 level %d（迟到 +%llu/s）", degradeLevel, delta)
             ScreenPermissionDiagnostics.log(
                 "watchdog degrade level=\(degradeLevel) badDelta=\(delta) dropped=\(s.droppedLate) skipped=\(s.skippedBacklog) expired=\(s.expiredRequests) p50=\(s.interpP50Ms)")
+            PersistentDiagnosticsLog.log(
+                "watchdog degrade level=\(degradeLevel) badDelta=\(delta) dropped=\(s.droppedLate) skipped=\(s.skippedBacklog) expired=\(s.expiredRequests) p50=\(s.interpP50Ms) fullscreen=\(fullscreenForDiagnostics) src=\(sourceLabel) plan=\(planLabel)")
             restartAction?()
         }
     }
