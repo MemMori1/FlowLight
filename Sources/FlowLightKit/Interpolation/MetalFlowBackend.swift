@@ -236,8 +236,10 @@ public final class MetalFlowBackend: InterpolationBackend {
             if cachedPrev == nil { encodeRGBA(src: prevSrc, dst: rgbaPrev, pipeline: rgbaPipeline, cb: cb, alive: &alive) }
             encodeRGBA(src: curSrc, dst: rgbaCur, pipeline: rgbaPipeline, cb: cb, alive: &alive)
         }
-        cb.commit()
-        cb.waitUntilCompleted()
+        // convert 异步完成后再提交光流：不在采集线程 waitUntilCompleted 同步等 GPU，
+        // 省唤醒延迟且采集线程立即返回（在途把关由调度器 pendingRequests 负责）。
+        cb.addCompletedHandler { [self, alive] _ in
+        _ = alive
         let convertMs = (MonotonicClock.now() - tSubmit) * 1000
         cacheLock.lock()
         cachedRGBA = rgbaCur
@@ -293,6 +295,8 @@ public final class MetalFlowBackend: InterpolationBackend {
                 completion(result)
             }
         }
+        }
+        cb.commit()
     }
 
     // MARK: - warp
@@ -325,7 +329,7 @@ public final class MetalFlowBackend: InterpolationBackend {
         let scaleY = Float(outH) / Float(max(1, flowH))
 
         if is10Bit { warp10(request: request, fwd: fwd, bwd: bwd, prev: prev, cur: cur, fwdT: fwdT, bwdT: bwdT,
-                            scaleX: scaleX, scaleY: scaleY, queue: queue, device: device, completion: completion); return }
+                            scaleX: scaleX, scaleY: scaleY, queue: queue, device: device, alive: alive, completion: completion); return }
 
         // P0 #1：全分辨率 flow 细化（只对不一致像素做局部搜索）
         var fwdUse = fwdT
@@ -381,21 +385,24 @@ public final class MetalFlowBackend: InterpolationBackend {
             enc.endEncoding()
             _ = i
         }
-        cb.commit()
-        cb.waitUntilCompleted()
-
-        let outFormat = VideoFormat(width: outW, height: outH,
-                                    nominalFPS: request.current.format.nominalFPS,
-                                    pixelFormat: .bgra8, color: request.current.format.color)
-        let delta = CMTimeSubtract(request.current.pts, request.previous.pts)
-        var frames: [FramePacket] = []
-        for (i, phase) in request.phases.enumerated() {
-            let t = CMTimeAdd(request.previous.pts,
-                              CMTimeMultiplyByFloat64(delta, multiplier: Double(phase)))
-            frames.append(FramePacket(id: 0, pts: t, hostTime: MonotonicClock.nowNanos(),
-                                      format: outFormat, buffer: request.outputs[i], flags: .interpolated))
+        // 异步完成回调代替 waitUntilCompleted：帧就绪时刻不变，省 VT 回调线程同步唤醒
+        let ow = outW, oh = outH
+        cb.addCompletedHandler { [alive] _ in
+            _ = alive
+            let outFormat = VideoFormat(width: ow, height: oh,
+                                        nominalFPS: request.current.format.nominalFPS,
+                                        pixelFormat: .bgra8, color: request.current.format.color)
+            let delta = CMTimeSubtract(request.current.pts, request.previous.pts)
+            var frames: [FramePacket] = []
+            for (i, phase) in request.phases.enumerated() {
+                let t = CMTimeAdd(request.previous.pts,
+                                  CMTimeMultiplyByFloat64(delta, multiplier: Double(phase)))
+                frames.append(FramePacket(id: 0, pts: t, hostTime: MonotonicClock.nowNanos(),
+                                          format: outFormat, buffer: request.outputs[i], flags: .interpolated))
+            }
+            completion(.success(InterpolationResult(frames: frames)))
         }
-        completion(.success(InterpolationResult(frames: frames)))
+        cb.commit()
     }
 
     private func dumpFlow(fwd: CVPixelBuffer, bwd: CVPixelBuffer) {
@@ -440,6 +447,7 @@ public final class MetalFlowBackend: InterpolationBackend {
                         prev: (y: MTLTexture, uv: MTLTexture), cur: (y: MTLTexture, uv: MTLTexture),
                         fwdT: MTLTexture, bwdT: MTLTexture,
                         scaleX: Float, scaleY: Float, queue: MTLCommandQueue, device: MTLDevice,
+                        alive: [CVMetalTexture],
                         completion: @escaping (Result<InterpolationResult, FLError>) -> Void) {
         guard let config, let warp10Pipeline else {
             completion(.failure(.backendFailed(.metalFlow, -11, "warp10 state"))); return
@@ -472,19 +480,22 @@ public final class MetalFlowBackend: InterpolationBackend {
             enc.endEncoding()
             _ = i
         }
-        cb.commit()
-        cb.waitUntilCompleted()
-        let outFormat = VideoFormat(width: outW, height: outH,
-                                    nominalFPS: request.current.format.nominalFPS,
-                                    pixelFormat: .p010, color: request.current.format.color)
-        let delta = CMTimeSubtract(request.current.pts, request.previous.pts)
-        var frames: [FramePacket] = []
-        for (i, phase) in request.phases.enumerated() {
-            let t = CMTimeAdd(request.previous.pts, CMTimeMultiplyByFloat64(delta, multiplier: Double(phase)))
-            frames.append(FramePacket(id: 0, pts: t, hostTime: MonotonicClock.nowNanos(),
-                                      format: outFormat, buffer: request.outputs[i], flags: .interpolated))
+        let ow = outW, oh = outH
+        cb.addCompletedHandler { [alive] _ in
+            _ = alive
+            let outFormat = VideoFormat(width: ow, height: oh,
+                                        nominalFPS: request.current.format.nominalFPS,
+                                        pixelFormat: .p010, color: request.current.format.color)
+            let delta = CMTimeSubtract(request.current.pts, request.previous.pts)
+            var frames: [FramePacket] = []
+            for (i, phase) in request.phases.enumerated() {
+                let t = CMTimeAdd(request.previous.pts, CMTimeMultiplyByFloat64(delta, multiplier: Double(phase)))
+                frames.append(FramePacket(id: 0, pts: t, hostTime: MonotonicClock.nowNanos(),
+                                          format: outFormat, buffer: request.outputs[i], flags: .interpolated))
+            }
+            completion(.success(InterpolationResult(frames: frames)))
         }
-        completion(.success(InterpolationResult(frames: frames)))
+        cb.commit()
     }
 
     private func nv12Textures(_ pb: CVPixelBuffer, _ w: Int, _ h: Int,

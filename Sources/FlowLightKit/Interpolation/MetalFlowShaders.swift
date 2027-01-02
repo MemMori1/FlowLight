@@ -155,24 +155,30 @@ kernel void warp_blend(texture2d<float, access::sample> prevY [[texture(0)]],
     // v4 候选搜索（触发：前后向不一致 / 光流不连续 / 光度不一致）：
     // 邻域光流候选 + 零流（静止/字幕）+ 反向流，5 点十字块误差选最自洽的，
     // 单像素误差在细笔画上逐相位翻转是抽搐来源之一
-    float fw = float(fwd.get_width()), fh = float(fwd.get_height());
-    int2 base = int2(floor(uv * float2(fw, fh)));
-    int2 offs[9] = { int2(0, 0), int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1),
-                     int2(1, 1), int2(1, -1), int2(-1, 1), int2(-1, -1) };
+    // 邻域候选只在可能触发搜索/静止保护时才采：conf 高、光度一致且非静止的像素
+    // warp 本就可信，省 9 次采样（每相位重复一遍，是 warp 耗时大头之一）。
+    // maxDev 单独触发（其余都正常）时跳过搜索：落点已一致，候选结果与 warp 无异。
+    bool needCand = (conf < 0.85) || (photoErr > 0.06) || (staticW > 0.01);
     float2 cand[11];
     float maxDev = 0.0;
-    for (int i = 0; i < 9; i++) {
-        int2 cc = clamp(base + offs[i], int2(0), int2(int(fw) - 1, int(fh) - 1));
-        float2 cuv = (float2(cc) + 0.5) / float2(fw, fh);
-        float2 fc = fwd.sample(sn, cuv).xy * float2(scaleX, scaleY);
-        float fcl = length(fc);
-        if (fcl > maxFlow) fc *= maxFlow / fcl;
-        cand[i] = fc;
-        maxDev = max(maxDev, length(fc - f));
+    if (needCand) {
+        float fw = float(fwd.get_width()), fh = float(fwd.get_height());
+        int2 base = int2(floor(uv * float2(fw, fh)));
+        int2 offs[9] = { int2(0, 0), int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1),
+                         int2(1, 1), int2(1, -1), int2(-1, 1), int2(-1, -1) };
+        for (int i = 0; i < 9; i++) {
+            int2 cc = clamp(base + offs[i], int2(0), int2(int(fw) - 1, int(fh) - 1));
+            float2 cuv = (float2(cc) + 0.5) / float2(fw, fh);
+            float2 fc = fwd.sample(sn, cuv).xy * float2(scaleX, scaleY);
+            float fcl = length(fc);
+            if (fcl > maxFlow) fc *= maxFlow / fcl;
+            cand[i] = fc;
+            maxDev = max(maxDev, length(fc - f));
+        }
+        cand[9] = float2(0.0);   // 静止候选
+        cand[10] = -b;           // 反向流候选
     }
-    cand[9] = float2(0.0);   // 静止候选
-    cand[10] = -b;           // 反向流候选
-    if (conf < 0.85 || maxDev > 1.5 || photoErr > 0.06) {
+    if (needCand && (conf < 0.85 || maxDev > 1.5 || photoErr > 0.06)) {
         float bestErr = 1e9;
         int bestIdx = 0;
         float errs[11];
@@ -291,24 +297,30 @@ kernel void warp_blend_p010(texture2d<float, access::sample> prevY [[texture(0)]
     float2 uv0C = uvC - (t * f) / wh;
     float2 uv1C = uvC - ((1.0 - t) * b) / wh;
     float photoErr = abs(prevY.sample(s, uv0C).r - curY.sample(s, uv1C).r);
-    float fw = float(fwd.get_width()), fh = float(fwd.get_height());
-    int2 base = int2(floor(uvC * float2(fw, fh)));
-    int2 offs[9] = { int2(0, 0), int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1),
-                     int2(1, 1), int2(1, -1), int2(-1, 1), int2(-1, -1) };
+    // 同 8-bit 路径：邻域候选按需采（中心静止度近似子像素静止保护需求）
+    float staticWC = 1.0 - smoothstep(0.004, 0.018,
+        abs(prevY.sample(s, uvC).r - curY.sample(s, uvC).r));
+    bool needCand = (conf < 0.85) || (photoErr > 0.06) || (staticWC > 0.01);
     float2 cand[11];
     float maxDev = 0.0;
-    for (int i = 0; i < 9; i++) {
-        int2 cc = clamp(base + offs[i], int2(0), int2(int(fw) - 1, int(fh) - 1));
-        float2 cuv = (float2(cc) + 0.5) / float2(fw, fh);
-        float2 fc = fwd.sample(sn, cuv).xy * sc;
-        float fcl = length(fc);
-        if (fcl > maxFlow) fc *= maxFlow / fcl;
-        cand[i] = fc;
-        maxDev = max(maxDev, length(fc - f));
+    if (needCand) {
+        float fw = float(fwd.get_width()), fh = float(fwd.get_height());
+        int2 base = int2(floor(uvC * float2(fw, fh)));
+        int2 offs[9] = { int2(0, 0), int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1),
+                         int2(1, 1), int2(1, -1), int2(-1, 1), int2(-1, -1) };
+        for (int i = 0; i < 9; i++) {
+            int2 cc = clamp(base + offs[i], int2(0), int2(int(fw) - 1, int(fh) - 1));
+            float2 cuv = (float2(cc) + 0.5) / float2(fw, fh);
+            float2 fc = fwd.sample(sn, cuv).xy * sc;
+            float fcl = length(fc);
+            if (fcl > maxFlow) fc *= maxFlow / fcl;
+            cand[i] = fc;
+            maxDev = max(maxDev, length(fc - f));
+        }
+        cand[9] = float2(0.0);
+        cand[10] = -b;
     }
-    cand[9] = float2(0.0);
-    cand[10] = -b;
-    bool search = (conf < 0.85 || maxDev > 1.5 || photoErr > 0.06);
+    bool search = needCand && (conf < 0.85 || maxDev > 1.5 || photoErr > 0.06);
     float2 bestFC = f;
     float searchOk = 0.0;
     float failW = 0.0;

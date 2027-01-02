@@ -42,15 +42,15 @@ final class PhaseMathTests: XCTestCase {
         // 2× 及以下保持 Δ
         XCTAssertEqual(PhaseMath.delay(sourceFPS: 30, ratio: 2), 1.0 / 30.0, accuracy: 1e-9)
         XCTAssertEqual(PhaseMath.delay(sourceFPS: 60, ratio: 2), 1.0 / 60.0, accuracy: 1e-9)
-        // 30fps 4×：首槽距提交 = delay − Δ + Δ/4 = 42ms（2027-01-02 由 26ms 提高：
-        // 26ms 只比后端 p50 ~20ms 多 6ms，抖动越过就堵队列、重复帧 +4~6/秒）
+        // 30fps 4×：首槽距提交 = delay − Δ + Δ/4 = 32ms（2027-01-02 先由 26ms 提 42ms 止血，
+        // 后端优化后 p50 ~19ms/p99 ~24ms，再降 32ms 压延迟）
         let d4 = PhaseMath.delay(sourceFPS: 30, ratio: 4)
-        XCTAssertEqual(d4 - 1.0 / 30.0 + 1.0 / 120.0, 0.042, accuracy: 1e-9)
-        // 30fps 3×：首槽距提交 = delay − Δ + Δ/3 = 42ms
+        XCTAssertEqual(d4 - 1.0 / 30.0 + 1.0 / 120.0, 0.032, accuracy: 1e-9)
+        // 30fps 3×：首槽距提交 = delay − Δ + Δ/3 = 32ms
         let d3 = PhaseMath.delay(sourceFPS: 30, ratio: 3)
-        XCTAssertEqual(d3 - 1.0 / 30.0 + 1.0 / 90.0, 0.042, accuracy: 1e-9)
-        // 有理 3.2× @50fps：首槽（相位≈1/3.2）距提交 42ms
+        XCTAssertEqual(d3 - 1.0 / 30.0 + 1.0 / 90.0, 0.032, accuracy: 1e-9)
+        // 有理 3.2× @50fps：首槽（相位≈1/3.2）距提交 32ms
         let dr = PhaseMath.delay(sourceFPS: 50, ratio: 3.2)
-        XCTAssertEqual(dr - 1.0 / 50.0 + 1.0 / 160.0, 0.042, accuracy: 1e-9)
+        XCTAssertEqual(dr - 1.0 / 50.0 + 1.0 / 160.0, 0.032, accuracy: 1e-9)
     }
 }
