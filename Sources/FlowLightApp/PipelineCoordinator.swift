@@ -75,6 +75,8 @@ final class PipelineCoordinator {
     var formatPreference: ((String) -> String?)?
     var onFormatChosen: ((String, String) -> Void)?
     var interpSigma: Double = 4.0
+    /// 插帧引擎：auto/opticalFlow 光流，rife 神经（仅整数 2×/4× SDR，其余回退光流）
+    var interpEngine: String = "auto"
     var interpMaxFlow: Float = 128
     var interpConfMin: Float = 0.02
 
@@ -608,6 +610,20 @@ final class PipelineCoordinator {
             let cfg = InterpolationConfig(width: format.width, height: format.height,
                                           pixelFormat: format.pixelFormat,
                                           phases: plan.phases, multiplier: m)
+            // ⓪ RIFE 神经插帧（用户在设置里选）：仅整数 2×/4× + SDR，降级时跳过回退光流。
+            if interpEngine == "rife", degradeLevel < 1,
+               integerM == 2,
+               format.pixelFormat == .nv12 || format.pixelFormat == .bgra8 {
+                let rb = RIFEBackend()
+                rb.sourceFPS = plan.sourceFPS
+                do {
+                    try rb.prepare(cfg)
+                    modeLabel = "RIFE \(m)×"
+                    return (rb, PhaseMath.rifeHeadroom)
+                } catch {
+                    NSLog("FlowLight: RIFE prepare failed，回退光流: \(error)")
+                }
+            }
             // ① 仅整数倍 + ≤1080p + NV12 → LLFI（降级时跳过）。
             // 4× 例外：LLFI 1080p 4× 实测 ~35ms > 30fps 源 33ms/对预算，必然掉帧被看门狗降级，
             // 故源 ≥29fps 的 4× 直接走 MetalFlow（~21ms/对）；24fps 源预算 41.7ms 仍走 LLFI。

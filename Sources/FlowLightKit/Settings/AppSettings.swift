@@ -5,8 +5,11 @@ public struct InterpolationSettings: Codable, Sendable, Equatable {
     /// 新增 adaptive/x3 不影响旧 settings.json（旧值 auto/off/x2/x4 照常解码）。
     public enum Mode: String, Codable, Sendable { case auto, adaptive, off, x2, x3, x4 }
     public enum Quality: String, Codable, Sendable { case balanced, quality, lowLatency }
+    /// 插帧引擎：auto/opticalFlow = LLFI+MetalFlow 光流；rife = 神经插帧（仅 2× SDR）。
+    public enum Engine: String, Codable, Sendable { case auto, opticalFlow, rife }
 
     public var mode: Mode = .auto
+    public var engine: Engine = .auto
     public var quality: Quality = .balanced
     public var sigma: Double = 4.0
     public var maxFlow: Double = 128
@@ -15,10 +18,11 @@ public struct InterpolationSettings: Codable, Sendable, Equatable {
 
     // 逐字段 decodeIfPresent：缺字段用默认；未知 mode/quality（新版写、旧版读）回退默认，
     // 不因一个枚举值丢掉整份设置。
-    private enum CodingKeys: String, CodingKey { case mode, quality, sigma, maxFlow, confMin }
+    private enum CodingKeys: String, CodingKey { case mode, engine, quality, sigma, maxFlow, confMin }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         mode = (try c.decodeIfPresent(String.self, forKey: .mode)).flatMap(Mode.init(rawValue:)) ?? .auto
+        engine = (try c.decodeIfPresent(String.self, forKey: .engine)).flatMap(Engine.init(rawValue:)) ?? .auto
         quality = (try c.decodeIfPresent(String.self, forKey: .quality)).flatMap(Quality.init(rawValue:)) ?? .balanced
         sigma = try c.decodeIfPresent(Double.self, forKey: .sigma) ?? 4.0
         maxFlow = try c.decodeIfPresent(Double.self, forKey: .maxFlow) ?? 128
@@ -208,6 +212,7 @@ public struct ShortcutSettings: Codable, Sendable, Equatable {
 public struct SourceProfile: Codable, Sendable, Equatable {
     public var name: String = ""
     public var interpolationMode: String = "auto"
+    public var interpEngine: String = "auto"
     public var metalFX: Bool = true
     public var toneMapHDR: Bool = false
     public var hdrWhiteNits: Double = 203
@@ -229,7 +234,7 @@ public struct SourceProfile: Codable, Sendable, Equatable {
     public var micDenoiseStrength: Double = 0.5
     public init() {}
     private enum CodingKeys: String, CodingKey {
-        case name, interpolationMode, metalFX, toneMapHDR, hdrWhiteNits, hdrPeakNits,
+        case name, interpolationMode, interpEngine, metalFX, toneMapHDR, hdrWhiteNits, hdrPeakNits,
              hdrExposure, codec, recordSource, audioOffsetMs, filters, cropMode, hideCursor,
              audioSourceVolume, micEnabled, micVolume, micMonitorDelayMs,
              micDenoiseEnabled, micDenoiseStrength
@@ -238,6 +243,7 @@ public struct SourceProfile: Codable, Sendable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
         interpolationMode = try c.decodeIfPresent(String.self, forKey: .interpolationMode) ?? "auto"
+        interpEngine = try c.decodeIfPresent(String.self, forKey: .interpEngine) ?? "auto"
         metalFX = try c.decodeIfPresent(Bool.self, forKey: .metalFX) ?? true
         toneMapHDR = try c.decodeIfPresent(Bool.self, forKey: .toneMapHDR) ?? false
         hdrWhiteNits = try c.decodeIfPresent(Double.self, forKey: .hdrWhiteNits) ?? 203

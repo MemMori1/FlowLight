@@ -91,6 +91,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             model.showHUD = settings.showHUD
             model.metalFX = settings.upscale.enabled
             model.interpolationMode = Self.interpMode(settings.interpolation.mode).rawValue
+            model.interpEngine = settings.interpolation.engine.rawValue
             model.recordSource = settings.recording.source
             model.codec = Self.recorderCodec(settings.recording.codec).rawValue
             model.audioOffset = settings.audio.offsetMs
@@ -213,6 +214,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             model.setWithoutCallbacks { model.interpolationMode = raw }
             NSLog("FlowLight: FL_INTERP=%@（冒烟覆盖）", raw)
         }
+        // 冒烟覆盖：FL_ENGINE=auto|opticalFlow|rife（不落盘，见 saveSettings）
+        if let raw = ProcessInfo.processInfo.environment["FL_ENGINE"],
+           InterpolationSettings.Engine(rawValue: raw) != nil {
+            coordinator.interpEngine = raw
+            model.setWithoutCallbacks { model.interpEngine = raw }
+            NSLog("FlowLight: FL_ENGINE=%@（冒烟覆盖）", raw)
+        }
         preview.frameProvider = { [weak coordinator] target in coordinator?.nextFrame(forTarget: target) }
         coordinator.start()
         buildSources()
@@ -302,6 +310,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.onInterp = { [weak self] raw in
             guard let self, let m = PipelineCoordinator.InterpolationMode(rawValue: raw) else { return }
             self.coordinator.interpolationMode = m
+            self.saveSettings()
+            self.coordinator.restartPipeline()
+        }
+        model.onInterpEngine = { [weak self] raw in
+            guard let self else { return }
+            self.coordinator.interpEngine = raw
             self.saveSettings()
             self.coordinator.restartPipeline()
         }
@@ -453,6 +467,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var prof = SourceProfile()
         prof.name = name
         prof.interpolationMode = model.interpolationMode
+        prof.interpEngine = model.interpEngine
         prof.metalFX = model.metalFX
         prof.toneMapHDR = model.toneMapHDR
         prof.hdrWhiteNits = model.hdrWhiteNits
@@ -507,6 +522,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         defer { applyingProfile = false }
         // 经 model 回调真生效（插帧重启管线、超分/HDR 同步 preview、落盘）
         if model.interpolationMode != prof.interpolationMode { model.interpolationMode = prof.interpolationMode }
+        if model.interpEngine != prof.interpEngine { model.interpEngine = prof.interpEngine }
         if model.metalFX != prof.metalFX { model.metalFX = prof.metalFX }
         model.setWithoutCallbacks {
             model.toneMapHDR = prof.toneMapHDR
@@ -868,6 +884,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func applySettingsToCoordinator() {
         coordinator.interpolationMode = Self.interpMode(settings.interpolation.mode)
+        coordinator.interpEngine = settings.interpolation.engine.rawValue
         coordinator.interpSigma = settings.interpolation.sigma
         coordinator.interpMaxFlow = Float(settings.interpolation.maxFlow)
         coordinator.interpConfMin = Float(settings.interpolation.confMin)
@@ -926,6 +943,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // FL_INTERP 冒烟覆盖不落盘，避免测试模式污染用户设置
         if ProcessInfo.processInfo.environment["FL_INTERP"] == nil {
             settings.interpolation.mode = Self.settingsMode(coordinator.interpolationMode)
+        }
+        if ProcessInfo.processInfo.environment["FL_ENGINE"] == nil {
+            settings.interpolation.engine = InterpolationSettings.Engine(rawValue: coordinator.interpEngine) ?? .auto
         }
         settings.recording.source = coordinator.recordSource == .display ? "display" : "capture"
         settings.audio.offsetMs = Int(coordinator.audioOffsetMs)

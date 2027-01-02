@@ -75,6 +75,10 @@ final class AppModel: ObservableObject {
     @Published var interpolationMode: String = "auto" {
         didSet { if !suppress { onInterp?(interpolationMode) } }
     }
+    /// 插帧引擎：auto/opticalFlow 光流，rife 神经
+    @Published var interpEngine: String = "auto" {
+        didSet { if !suppress { onInterpEngine?(interpEngine) } }
+    }
     @Published var metalFX: Bool = true {
         didSet { if !suppress { onMetalFX?(metalFX) } }
     }
@@ -103,6 +107,7 @@ final class AppModel: ObservableObject {
 
     var onSelect: ((String) -> Void)?
     var onInterp: ((String) -> Void)?
+    var onInterpEngine: ((String) -> Void)?
     var onMetalFX: ((Bool) -> Void)?
     var onRecordSource: ((String) -> Void)?
     var onCodec: ((String) -> Void)?

@@ -58,6 +58,13 @@ if [ ! -f "$ICNS" ]; then
   iconutil -c icns /tmp/FlowLight.iconset -o "$ICNS"
 fi
 cp "$ICNS" "$APP/Contents/Resources/AppIcon.icns"
+for m in RIFE-640 RIFE-768; do
+  if [ -d "$ROOT/Resources/$m.mlpackage" ]; then
+    cp -R "$ROOT/Resources/$m.mlpackage" "$APP/Contents/Resources/$m.mlpackage"
+    echo "已打包 $m 模型 $(du -sh "$APP/Contents/Resources/$m.mlpackage" | cut -f1)"
+  fi
+done
+cp "$ROOT/Resources/LICENSE-RIFE" "$APP/Contents/Resources/LICENSE-RIFE" 2>/dev/null || true
 
 echo "== 5/5 签名 =="
 SIGN_IDENTITY="${FL_SIGN_IDENTITY:-Apple Development: wcg142857@gmail.com (HAVX4C7Q25)}"

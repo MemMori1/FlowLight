@@ -16,7 +16,7 @@ public enum FLError: Error, Equatable, Sendable {
 }
 
 public enum BackendID: String, Codable, Sendable {
-    case llfi, metalFlow, frc, passthrough
+    case llfi, metalFlow, frc, passthrough, rife
 
     public var label: String {
         switch self {
@@ -24,6 +24,7 @@ public enum BackendID: String, Codable, Sendable {
         case .metalFlow: return "MetalFlow"
         case .frc: return "FRC"
         case .passthrough: return "直通"
+        case .rife: return "RIFE"
         }
     }
 }

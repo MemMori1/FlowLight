@@ -28,6 +28,8 @@ public enum PhaseMath {
     // 46ms = 后端 p99 约 32ms + 60Hz 采集网格交付抖动约 12ms + 余量。
     public static let metalFlowHeadroom: Double = 0.046
     public static let llfiHeadroom: Double = 0.016
+    /// RIFE 首槽余量：Core ML 小画布推理 + 输入/输出转换（bench 实测后定，见 docs/RIFE.md）。
+    public static let rifeHeadroom: Double = 0.055
     public static func delay(sourceFPS: Double, ratio: Double,
                              headroom: Double? = nil) -> Double {
         guard sourceFPS > 0 else { return 0 }

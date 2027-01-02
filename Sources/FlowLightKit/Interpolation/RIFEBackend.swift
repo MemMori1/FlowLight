@@ -1,0 +1,373 @@
+import Accelerate
+import CoreML
+import CoreMedia
+import CoreVideo
+import Foundation
+
+/// RIFE 神经插帧后端（Practical-RIFE v4 IFNet，Core ML fp16，MIT © Megvii）。
+///
+/// 模型约束（自转换小画布版，权重未改，见 docs/RIFE.md）：
+/// - 现成 960×544 版在基础款 M4 上推理 p50 49ms（ANE）超 24/30fps 预算，
+///   故自转 640×384（源 >25fps）与 768×448（源 ≤25fps 电影）两档，只出 t=0.5；
+/// - 只支持整数 2×（1 次推理）；3×/4×/自适应有理相位回退光流，不硬凑；
+/// - 源帧等比 fit 进模型画布（letterbox 黑边），输出裁回 fit 区再放大到源尺寸。
+///   插帧帧细节上限约画布尺寸，放大回全幅靠 vImage 双线性；
+///   源帧保持全幅原样，锐度交替是这个后端的固有代价，设置页已说明。
+/// - 仅 SDR：NV12（BT.709 video range）/ BGRA8；P010 HDR 回退 MetalFlow。
+public final class RIFEBackend: InterpolationBackend {
+    private static var frameCount = 0
+    public let id: BackendID = .rife
+    public var displayName: String { "RIFE \(config?.multiplier ?? 2)×" }
+
+    private var model: MLModel?
+    private var config: InterpolationConfig?
+    private var pool: CVPixelBufferPool?
+    private let queue = DispatchQueue(label: "flowlight.rife", qos: .userInteractive)
+    private var tearingDown = false
+    private let lock = NSLock()
+
+    // 模型画布与 fit 区（prepare 时按源宽高比算定）
+    private var canvasW = 640, canvasH = 384
+    private var fitW = 640, fitH = 384, fitX = 0, fitY = 0
+    /// 源帧率（选画布档位）：≤25fps 用 768×448，>25fps 用 640×384。
+    public var sourceFPS: Double = 30
+
+    public init() {}
+
+    /// 模型文件位置：环境变量覆盖（冒烟/bench）→ app bundle Resources。
+    public static func modelURL(canvas: String = "RIFE-640") -> URL? {
+        let fm = FileManager.default
+        if let p = ProcessInfo.processInfo.environment["FL_RIFE_MODEL"], fm.fileExists(atPath: p) {
+            return URL(fileURLWithPath: p)
+        }
+        if let res = Bundle.main.resourceURL {
+            for name in ["\(canvas).mlpackage", "\(canvas).mlmodelc"] {
+                let u = res.appendingPathComponent(name)
+                if fm.fileExists(atPath: u.path) { return u }
+            }
+        }
+        return nil
+    }
+
+    public static var isModelAvailable: Bool { modelURL() != nil }
+
+    public func prepare(_ cfg: InterpolationConfig) throws {
+        lock.lock(); tearingDown = false; lock.unlock()
+        guard cfg.multiplier == 2 else {
+            throw FLError.backendUnsupported(.rife, "仅支持 2×（小画布模型只出 t=0.5，4× 递归超预算）")
+        }
+        guard cfg.pixelFormat == .nv12 || cfg.pixelFormat == .bgra8 else {
+            throw FLError.backendUnsupported(.rife, "仅支持 SDR NV12/BGRA，HDR 请用光流")
+        }
+        let canvasName = sourceFPS <= 25 ? "RIFE-768" : "RIFE-640"
+        guard let url = Self.modelURL(canvas: canvasName) else {
+            throw FLError.backendUnsupported(.rife, "找不到 RIFE 模型文件")
+        }
+        let compiled = try Self.compiledModelURL(for: url)
+        let mc = MLModelConfiguration()
+        mc.computeUnits = .cpuAndNeuralEngine  // 实测最快：640 p50 19.2ms、768 28.1ms（all 22/32ms，GPU 67/91ms）
+        do {
+            model = try MLModel(contentsOf: compiled, configuration: mc)
+        } catch {
+            throw FLError.backendUnsupported(.rife, "模型加载失败：\(error.localizedDescription)")
+        }
+        config = cfg
+        // 等比 fit 进画布（竖屏源用竖画布），fit 尺寸取偶数
+        if sourceFPS <= 25 { canvasW = 768; canvasH = 448 } else { canvasW = 640; canvasH = 384 }
+        let scale = min(Double(canvasW) / Double(cfg.width), Double(canvasH) / Double(cfg.height))
+        fitW = max(2, Int(Double(cfg.width) * scale) & ~1)
+        fitH = max(2, Int(Double(cfg.height) * scale) & ~1)
+        fitX = (canvasW - fitW) / 2
+        fitY = (canvasH - fitH) / 2
+        makePool(cfg)
+        // 试跑一帧：加载成功 ≠ 能推理（计算单元分区回退可能极慢/报错），
+        // 顺带把首次推理的图编译开销挡在 prepare，不进播放期。
+        let t0 = Date()
+        do {
+            let a = try makeCanvasArray()
+            _ = try predict(a, a)
+        } catch {
+            throw FLError.backendUnsupported(.rife, "试跑失败：\(error.localizedDescription)")
+        }
+        NSLog("FlowLight: RIFE prepare ok %dx%d fit %dx%d@%d,%d 首帧试跑 %.0f ms",
+              cfg.width, cfg.height, fitW, fitH, fitX, fitY, Date().timeIntervalSince(t0) * 1000)
+    }
+
+    /// .mlpackage 首次编译后缓存到 ~/Library/Caches/FlowLight（按源文件大小+修改时间失效）。
+    private static func compiledModelURL(for url: URL) throws -> URL {
+        if url.pathExtension == "mlmodelc" { return url }
+        let fm = FileManager.default
+        let attrs = try? fm.attributesOfItem(atPath: url.appendingPathComponent("Data/com.apple.CoreML/weights/weight.bin").path)
+        let stamp = "\(attrs?[.size] as? Int ?? 0)-\(Int((attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0))"
+        let cacheDir = fm.urls(for: .cachesDirectory, in: .userDomainMask).first!
+            .appendingPathComponent("FlowLight", isDirectory: true)
+        try fm.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        let cached = cacheDir.appendingPathComponent("\(url.deletingPathExtension().lastPathComponent)-\(stamp).mlmodelc")
+        if fm.fileExists(atPath: cached.path) { return cached }
+        let compiled = try MLModel.compileModel(at: url)
+        try? fm.removeItem(at: cached)
+        try fm.moveItem(at: compiled, to: cached)
+        return cached
+    }
+
+    private func makePool(_ cfg: InterpolationConfig) {
+        let attrs: [String: Any] = [
+            kCVPixelBufferPixelFormatTypeKey as String: PixelFormat.bgra8.cvPixelFormat,
+            kCVPixelBufferWidthKey as String: cfg.width,
+            kCVPixelBufferHeightKey as String: cfg.height,
+            kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any](),
+            kCVPixelBufferMetalCompatibilityKey as String: true,
+        ]
+        var p: CVPixelBufferPool?
+        if CVPixelBufferPoolCreate(kCFAllocatorDefault, nil, attrs as CFDictionary, &p) == kCVReturnSuccess {
+            pool = p
+        }
+    }
+
+    public func dequeueOutputs(_ count: Int) -> [CVPixelBuffer] {
+        guard let pool else { return [] }
+        var out: [CVPixelBuffer] = []
+        for _ in 0..<count {
+            var pb: CVPixelBuffer?
+            if CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pb) == kCVReturnSuccess, let pb {
+                out.append(pb)
+            }
+        }
+        return out
+    }
+
+    public func submit(_ req: InterpolationRequest,
+                       completion: @escaping (Result<InterpolationResult, FLError>) -> Void) {
+        guard model != nil, let cfg = config else {
+            completion(.failure(.backendUnsupported(.rife, "未 prepare")))
+            return
+        }
+        let phases = req.phases
+        guard req.outputs.count == phases.count, !phases.isEmpty else {
+            completion(.failure(.backendFailed(.rife, -1, "outputs/phases 不一致")))
+            return
+        }
+        // 只接受 2× 相位 [0.5]
+        let isX2 = phases.count == 1 && abs(phases[0] - 0.5) < 0.01
+        guard isX2 else {
+            completion(.failure(.backendUnsupported(.rife, "相位 \(phases) 不支持")))
+            return
+        }
+        lock.lock()
+        let down = tearingDown
+        lock.unlock()
+        if down {
+            completion(.failure(.backendFailed(.rife, -5, "tearing down")))
+            return
+        }
+        queue.async { [self] in
+            do {
+                let t0 = Date()
+                let prev = try canvasArray(from: req.previous.buffer, format: cfg.pixelFormat)
+                let cur = try canvasArray(from: req.current.buffer, format: cfg.pixelFormat)
+                let t1 = Date()
+                let mid = try predict(prev, cur)
+                let t2 = Date()
+                let arrays: [MLMultiArray] = [mid]
+                let delta = CMTimeSubtract(req.current.pts, req.previous.pts)
+                var frames: [FramePacket] = []
+                for (i, phase) in phases.enumerated() {
+                    try writeOutput(arrays[i], into: req.outputs[i])
+                    let t = CMTimeAdd(req.previous.pts,
+                                      CMTimeMultiplyByFloat64(delta, multiplier: Double(phase)))
+                    let hostTicks = req.previous.hostTime
+                        + UInt64(Double(req.current.hostTime &- req.previous.hostTime) * Double(phase))
+                    var fmt = req.current.format
+                    fmt.pixelFormat = .bgra8
+                    frames.append(FramePacket(id: 0, pts: t, hostTime: hostTicks,
+                                              format: fmt, buffer: req.outputs[i],
+                                              flags: .interpolated))
+                }
+                Self.frameCount += 1
+                if Self.frameCount % 30 == 0 {
+                    ScreenPermissionDiagnostics.log(String(format: "RIFE timing convert %.1fms predict %.1fms write %.1fms",
+                          t1.timeIntervalSince(t0)*1000, t2.timeIntervalSince(t1)*1000,
+                          Date().timeIntervalSince(t2)*1000))
+                }
+                completion(.success(InterpolationResult(frames: frames)))
+            } catch let e as FLError {
+                completion(.failure(e))
+            } catch {
+                completion(.failure(.backendFailed(.rife, -6, error.localizedDescription)))
+            }
+        }
+    }
+
+    public func teardown() {
+        lock.lock(); tearingDown = true; lock.unlock()
+        // 等队列里在途推理收尾再放模型，避免 prediction 中途释放
+        queue.sync {}
+        model = nil
+        config = nil
+        pool = nil
+    }
+
+    // MARK: - 推理
+
+    private func makeCanvasArray() throws -> MLMultiArray {
+        try MLMultiArray(shape: [1, 3, NSNumber(value: canvasH), NSNumber(value: canvasW)],
+                         dataType: .float32)
+    }
+
+    private func predict(_ a: MLMultiArray, _ b: MLMultiArray) throws -> MLMultiArray {
+        guard let model else { throw FLError.backendUnsupported(.rife, "未 prepare") }
+        let provider = try MLDictionaryFeatureProvider(dictionary: [
+            "frame0": MLFeatureValue(multiArray: a),
+            "frame1": MLFeatureValue(multiArray: b),
+        ])
+        let out = try model.prediction(from: provider)
+        guard let arr = out.featureValue(for: "output")?.multiArrayValue else {
+            throw FLError.backendFailed(.rife, -7, "模型无 output")
+        }
+        return arr
+    }
+
+    // MARK: - 像素转换
+
+    /// 源帧 → 画布平面 RGB float（letterbox 黑边，fit 区等比缩放）。
+    private func canvasArray(from buffer: CVPixelBuffer, format: PixelFormat) throws -> MLMultiArray {
+        // 先把源缩到 fit 尺寸的 BGRA8888（vImage），再去交织成平面 float。
+        var fitBGRA = [UInt8](repeating: 0, count: fitW * fitH * 4)
+        try scaleToFitBGRA(buffer, format: format, into: &fitBGRA)
+        let arr = try makeCanvasArray()
+        let plane = canvasW * canvasH
+        let p = arr.dataPointer.bindMemory(to: Float.self, capacity: plane * 3)
+        // 黑边清零（MLMultiArray 不保证零初始化）
+        p.initialize(repeating: 0, count: plane * 3)
+        let inv: Float = 1.0 / 255.0
+        fitBGRA.withUnsafeBufferPointer { src in
+            DispatchQueue.concurrentPerform(iterations: fitH) { y in
+                let rowOff = (fitY + y) * canvasW + fitX
+                var s = y * fitW * 4
+                for x in 0..<fitW {
+                    let i = rowOff + x
+                    p[i] = Float(src[s + 2]) * inv            // R
+                    p[plane + i] = Float(src[s + 1]) * inv    // G
+                    p[2 * plane + i] = Float(src[s]) * inv    // B
+                    s += 4
+                }
+            }
+        }
+        return arr
+    }
+
+    /// 模型输出 → 裁 fit 区 → 放大到源尺寸 BGRA 输出缓冲。
+    private func writeOutput(_ arr: MLMultiArray, into output: CVPixelBuffer) throws {
+        guard let cfg = config else { return }
+        var fitBGRA = [UInt8](repeating: 0, count: fitW * fitH * 4)
+        // 输出 strides 不保证连续（Core ML 可能带 padding），按 strides 寻址
+        let strides = arr.strides.map { $0.intValue }   // [1, C, H, W]
+        let sC = strides.count > 1 ? strides[1] : canvasW * canvasH
+        let sH = strides.count > 2 ? strides[2] : canvasW
+        let sW = strides.count > 3 ? strides[3] : 1
+        // 模型 IO 是 fp16（compute_precision FLOAT16），按 dataType 读，别按 Float 越界
+        let isF16 = arr.dataType == .float16
+        let p32 = arr.dataPointer.bindMemory(to: Float.self, capacity: arr.count + 2 * sC)
+        let p16 = arr.dataPointer.bindMemory(to: Float16.self, capacity: arr.count + 2 * sC)
+        func val(_ i: Int) -> Float { isF16 ? Float(p16[i]) : p32[i] }
+        fitBGRA.withUnsafeMutableBufferPointer { dst in
+            DispatchQueue.concurrentPerform(iterations: fitH) { y in
+                let rowOff = (fitY + y) * sH + fitX * sW
+                var d = y * fitW * 4
+                for x in 0..<fitW {
+                    let i = rowOff + x * sW
+                    dst[d] = UInt8(max(0, min(1, val(2 * sC + i))) * 255)     // B
+                    dst[d + 1] = UInt8(max(0, min(1, val(sC + i))) * 255)     // G
+                    dst[d + 2] = UInt8(max(0, min(1, val(i))) * 255)          // R
+                    dst[d + 3] = 255
+                    d += 4
+                }
+            }
+        }
+        CVPixelBufferLockBaseAddress(output, [])
+        defer { CVPixelBufferUnlockBaseAddress(output, []) }
+        guard let base = CVPixelBufferGetBaseAddress(output) else {
+            throw FLError.backendFailed(.rife, -8, "输出缓冲无地址")
+        }
+        var dstImg = vImage_Buffer(data: base, height: vImagePixelCount(cfg.height),
+                                   width: vImagePixelCount(cfg.width),
+                                   rowBytes: CVPixelBufferGetBytesPerRow(output))
+        let err = fitBGRA.withUnsafeMutableBytes { raw -> vImage_Error in
+            var srcImg = vImage_Buffer(data: raw.baseAddress, height: vImagePixelCount(fitH),
+                                       width: vImagePixelCount(fitW), rowBytes: fitW * 4)
+            return vImageScale_ARGB8888(&srcImg, &dstImg, nil, vImage_Flags(kvImageHighQualityResampling))
+        }
+        guard err == kvImageNoError else {
+            throw FLError.backendFailed(.rife, Int32(err), "vImageScale 输出失败")
+        }
+    }
+
+    /// 源缓冲（NV12/BGRA）→ fit 尺寸 BGRA8888。
+    private func scaleToFitBGRA(_ buffer: CVPixelBuffer, format: PixelFormat,
+                                into dst: inout [UInt8]) throws {
+        CVPixelBufferLockBaseAddress(buffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        let w = CVPixelBufferGetWidth(buffer), h = CVPixelBufferGetHeight(buffer)
+        switch format {
+        case .bgra8:
+            guard let base = CVPixelBufferGetBaseAddress(buffer) else {
+                throw FLError.backendFailed(.rife, -9, "源缓冲无地址")
+            }
+            var srcImg = vImage_Buffer(data: base, height: vImagePixelCount(h),
+                                       width: vImagePixelCount(w),
+                                       rowBytes: CVPixelBufferGetBytesPerRow(buffer))
+            let err = dst.withUnsafeMutableBytes { raw -> vImage_Error in
+                var dstImg = vImage_Buffer(data: raw.baseAddress, height: vImagePixelCount(fitH),
+                                           width: vImagePixelCount(fitW), rowBytes: fitW * 4)
+                return vImageScale_ARGB8888(&srcImg, &dstImg, nil, vImage_Flags(kvImageHighQualityResampling))
+            }
+            guard err == kvImageNoError else {
+                throw FLError.backendFailed(.rife, Int32(err), "vImageScale 输入失败")
+            }
+        case .nv12:
+            // Y 平面先缩到 fit，色度按 fit 坐标最近邻采样原 UV，BT.709 video range 转 RGB。
+            guard let yBase = CVPixelBufferGetBaseAddressOfPlane(buffer, 0),
+                  let uvBase = CVPixelBufferGetBaseAddressOfPlane(buffer, 1) else {
+                throw FLError.backendFailed(.rife, -10, "NV12 平面无地址")
+            }
+            var yFit = [UInt8](repeating: 0, count: fitW * fitH)
+            var ySrc = vImage_Buffer(data: yBase, height: vImagePixelCount(h),
+                                     width: vImagePixelCount(w),
+                                     rowBytes: CVPixelBufferGetBytesPerRowOfPlane(buffer, 0))
+            let err = yFit.withUnsafeMutableBytes { raw -> vImage_Error in
+                var yDst = vImage_Buffer(data: raw.baseAddress, height: vImagePixelCount(fitH),
+                                         width: vImagePixelCount(fitW), rowBytes: fitW)
+                return vImageScale_Planar8(&ySrc, &yDst, nil, vImage_Flags(kvImageHighQualityResampling))
+            }
+            guard err == kvImageNoError else {
+                throw FLError.backendFailed(.rife, Int32(err), "vImageScale Y 失败")
+            }
+            let uvRow = CVPixelBufferGetBytesPerRowOfPlane(buffer, 1)
+            let uv = uvBase.bindMemory(to: UInt8.self, capacity: uvRow * (h / 2))
+            let xScale = Double(w) / Double(fitW), yScale = Double(h) / Double(fitH)
+            dst.withUnsafeMutableBufferPointer { out in
+                DispatchQueue.concurrentPerform(iterations: fitH) { y in
+                    let uvY = min(h / 2 - 1, Int((Double(y) + 0.5) * yScale) / 2)
+                    var d = y * fitW * 4
+                    for x in 0..<fitW {
+                        let uvX = min(w / 2 - 1, Int((Double(x) + 0.5) * xScale) / 2)
+                        let cb = Float(uv[uvY * uvRow + uvX * 2]) - 128
+                        let cr = Float(uv[uvY * uvRow + uvX * 2 + 1]) - 128
+                        let yy = 1.164 * (Float(yFit[y * fitW + x]) - 16)
+                        out[d] = clamp8(yy + 2.115 * cb)        // B
+                        out[d + 1] = clamp8(yy - 0.213 * cb - 0.533 * cr)  // G
+                        out[d + 2] = clamp8(yy + 1.793 * cr)    // R
+                        out[d + 3] = 255
+                        d += 4
+                    }
+                }
+            }
+        default:
+            throw FLError.backendUnsupported(.rife, "格式 \(format.label) 不支持")
+        }
+    }
+
+    private func clamp8(_ v: Float) -> UInt8 {
+        UInt8(max(0, min(255, v)))
+    }
+}

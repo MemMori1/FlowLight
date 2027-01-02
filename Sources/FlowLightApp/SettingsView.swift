@@ -42,6 +42,13 @@ struct SettingsView: View {
                 }
                 Text("24fps 电影源会自动识别真实帧率；自适应按刷新率整数分频对齐节拍。")
                     .font(.caption).foregroundStyle(.secondary)
+                Picker("引擎", selection: $model.interpEngine) {
+                    Text("自动（光流）").tag("auto")
+                    Text("光流（LLFI / MetalFlow）").tag("opticalFlow")
+                    Text("RIFE 神经插帧").tag("rife")
+                }
+                Text("RIFE 只支持 2× 与 SDR 源，3×、4×、自适应和 HDR 自动回退光流；24fps 电影用 768×448 画布、30fps 用 640×384，人物边缘和字幕更稳，插帧帧锐度略逊、延迟比光流高。")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             Section("显示") {
                 Toggle("显示读数卡", isOn: $model.showHUD)
