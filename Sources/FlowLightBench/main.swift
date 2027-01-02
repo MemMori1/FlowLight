@@ -235,7 +235,9 @@ func makeTexturedSquareFrame(_ w: Int, _ h: Int, shift: Int) -> CVPixelBuffer? {
 
 /// 场景 4：背景平移 + 静止字幕条（字幕鬼影回归，2027-01-02 用户报 4× 字幕鬼影）。
 /// 字幕 = 黑描边 + 白笔画伪字形，位置不随背景动；GT 同理。
-func makeSubtitleFrame(_ w: Int, _ h: Int, shift: Int) -> CVPixelBuffer? {
+/// style 0 = 黑底白字（场景 4）；style 1 = 细描边无黑底 + 逐帧噪声（场景 5，
+/// 更接近 Infuse 真字幕：抗锯齿边缘与移动背景混合、采集噪声同点差非零）
+func makeSubtitleFrame(_ w: Int, _ h: Int, shift: Int, style: Int = 0, noiseSeed: Int = 0) -> CVPixelBuffer? {
     var pb: CVPixelBuffer?
     let attrs: [String: Any] = [kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()]
     let rc = CVPixelBufferCreate(kCFAllocatorDefault, w, h, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
@@ -251,20 +253,48 @@ func makeSubtitleFrame(_ w: Int, _ h: Int, shift: Int) -> CVPixelBuffer? {
             }
         }
         // 字幕带 y 900..<1000：伪字形网格（格 28×44，笔画 6px，确定性伪随机开关）
-        for gy in 0..<2 {
-            for gx in 0..<34 {
+        func strokes(_ gx: Int, _ gy: Int) -> [(Int, Int, Int, Int)] {
+            let seed = (gx * 2654435761 + gy * 40503) & 0xffff
+            if seed % 5 == 0 { return [] }
+            let x0 = 470 + gx * 28, y0 = 905 + gy * 48
+            var r: [(Int, Int, Int, Int)] = []
+            if seed & 1 != 0 { r.append((x0 + 3, y0 + 4, 18, 6)) }
+            if seed & 2 != 0 { r.append((x0 + 3, y0 + 19, 18, 6)) }
+            if seed & 4 != 0 { r.append((x0 + 3, y0 + 34, 18, 6)) }
+            if seed & 8 != 0 { r.append((x0 + 3, y0 + 4, 6, 36)) }
+            if seed & 16 != 0 { r.append((x0 + 15, y0 + 4, 6, 36)) }
+            if seed & 32 != 0 { r.append((x0 + 9, y0 + 4, 6, 36)) }
+            return r
+        }
+        func rect(_ x: Int, _ y: Int, _ rw: Int, _ rh: Int, _ v: UInt8) {
+            for yy in max(0, y)..<min(h, y + rh) {
+                memset(p + yy * stride + max(0, x), Int32(v), min(w, x + rw) - max(0, x))
+            }
+        }
+        if style == 0 {
+            for gy in 0..<2 { for gx in 0..<34 {
                 let seed = (gx * 2654435761 + gy * 40503) & 0xffff
-                if seed % 5 == 0 { continue }  // 字间空
-                let x0 = 470 + gx * 28, y0 = 905 + gy * 48
-                // 黑描边底
-                for y in y0..<(y0 + 44) { memset(p + y * stride + x0, 24, 24) }
-                // 白笔画：横竖笔画按 seed 组合
-                if seed & 1 != 0 { for y in (y0 + 4)..<(y0 + 10) { memset(p + y * stride + x0 + 3, 238, 18) } }
-                if seed & 2 != 0 { for y in (y0 + 19)..<(y0 + 25) { memset(p + y * stride + x0 + 3, 238, 18) } }
-                if seed & 4 != 0 { for y in (y0 + 34)..<(y0 + 40) { memset(p + y * stride + x0 + 3, 238, 18) } }
-                if seed & 8 != 0 { for y in (y0 + 4)..<(y0 + 40) { memset(p + y * stride + x0 + 3, 238, 6) } }
-                if seed & 16 != 0 { for y in (y0 + 4)..<(y0 + 40) { memset(p + y * stride + x0 + 15, 238, 6) } }
-                if seed & 32 != 0 { for y in (y0 + 4)..<(y0 + 40) { memset(p + y * stride + x0 + 9, 238, 6) } }
+                if seed % 5 == 0 { continue }
+                rect(470 + gx * 28, 905 + gy * 48, 24, 44, 24)
+                for (x, y, rw, rh) in strokes(gx, gy) { rect(x, y, rw, rh, 238) }
+            } }
+        } else {
+            // 先全部黑描边（笔画外扩 3px），再白笔画；字间透出移动背景
+            for gy in 0..<2 { for gx in 0..<34 {
+                for (x, y, rw, rh) in strokes(gx, gy) { rect(x - 3, y - 3, rw + 6, rh + 6, 24) }
+            } }
+            for gy in 0..<2 { for gx in 0..<34 {
+                for (x, y, rw, rh) in strokes(gx, gy) { rect(x, y, rw, rh, 238) }
+            } }
+            // 逐帧噪声 ±3（确定性哈希，noiseSeed<0 为干净 GT）
+            if noiseSeed >= 0 {
+                for y in 0..<h { for x in 0..<w {
+                    var hh = UInt32(truncatingIfNeeded: x &* 374761393 &+ y &* 668265263 &+ noiseSeed &* 974634211)
+                    hh = (hh ^ (hh >> 13)) &* 1274126177
+                    let n = Int((hh >> 16) % 7) - 3
+                    let idx = y * stride + x
+                    p[idx] = UInt8(max(0, min(255, Int(p[idx]) + n)))
+                } }
             }
         }
     }
@@ -972,6 +1002,37 @@ case "quality":
                         } }
                         print(String(format: "  MetalFlow 4× t=%.2f  全图 %.2f dB · 字幕带 %.2f dB",
                                      phases4[i], psnrLuma(outL, gtFull), psnrLuma(band, gb)))
+                    }
+                }
+            }
+        } catch { print("  MetalFlow 失败: \(error)") }
+    }
+
+    // 场景 5：细描边字幕 + 噪声 + 背景平移 16px（真字幕抽风回归，2027-01-02）
+    print("== 画质评测 5：细描边字幕+噪声 背景平移 16px（4×）==")
+    if let s0 = makeSubtitleFrame(W, H, shift: 0, style: 1, noiseSeed: 1),
+       let s1 = makeSubtitleFrame(W, H, shift: 16, style: 1, noiseSeed: 2) {
+        let phases5: [Float] = [0.25, 0.5, 0.75]
+        let pv5 = FramePacket(id: 1, pts: CMTime(value: 0, timescale: 30), hostTime: 0, format: fmt, buffer: s0)
+        let cu5 = FramePacket(id: 2, pts: CMTime(value: 2, timescale: 30), hostTime: 0, format: fmt, buffer: s1)
+        do {
+            let be = MetalFlowBackend()
+            try be.prepare(InterpolationConfig(width: W, height: H, pixelFormat: .nv12, phases: phases5, multiplier: 4))
+            let outs = be.dequeueOutputs(3); let sem = DispatchSemaphore(value: 0); var res: Result<InterpolationResult, FLError>?
+            be.submit(InterpolationRequest(previous: pv5, current: cu5, phases: phases5, outputs: outs)) { r in res = r; sem.signal() }
+            sem.wait(); be.teardown()
+            if case .success(let r)? = res {
+                for (i, f) in r.frames.enumerated() {
+                    let gtShift = [4, 8, 12][i]
+                    if let g = makeSubtitleFrame(W, H, shift: gtShift, style: 1, noiseSeed: -1) {
+                        let gtFull = lumaFromNV12(g).map { min(255.0, max(0.0, ($0 - 16.0) * 255.0 / 219.0)) }
+                        let outL = lumaFromBGRA(f.buffer)
+                        var band: [Double] = [], gb: [Double] = []
+                        for y in 890..<1010 { for x in 450..<1470 {
+                            band.append(outL[y * W + x]); gb.append(gtFull[y * W + x])
+                        } }
+                        print(String(format: "  MetalFlow 4× t=%.2f  全图 %.2f dB · 字幕带 %.2f dB",
+                                     phases5[i], psnrLuma(outL, gtFull), psnrLuma(band, gb)))
                     }
                 }
             }
