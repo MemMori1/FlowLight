@@ -603,4 +603,47 @@ extension PresentationSchedulerTests {
         XCTAssertTrue((400...620).contains(centerY10),
                       "P010 中灰 Y10 应约 502，实得 \(centerY10)")
     }
+
+    // 2027-01-02 19:17 崩溃回归：管线重建（帧率重规划）时 teardown+释放旧
+    // backend，在途 warp/convert 完成回调释放纹理时 textureCache 已死 → SIGSEGV。
+    // 提交后立刻 teardown 并释放 backend，completion 必须回调且不崩。
+    func testMetalFlowTeardownReleaseWhileInFlight() throws {
+        func frame(id: UInt64, t: Double, luma: UInt8) -> FramePacket {
+            let buf = FakeBackend.makeBuffer(width: 640, height: 360)!
+            CVPixelBufferLockBaseAddress(buf, [])
+            if let y = CVPixelBufferGetBaseAddressOfPlane(buf, 0) {
+                let stride = CVPixelBufferGetBytesPerRowOfPlane(buf, 0)
+                let ptr = y.assumingMemoryBound(to: UInt8.self)
+                for r in 0..<360 { memset(ptr + r * stride, Int32(luma), 640) }
+            }
+            CVPixelBufferUnlockBaseAddress(buf, [])
+            return FramePacket(id: id, pts: CMTime(value: Int64(t * 30), timescale: 30),
+                               hostTime: MonotonicClock.ticks(fromSeconds: t),
+                               format: VideoFormat(width: 640, height: 360,
+                                                   nominalFPS: 30, pixelFormat: .nv12),
+                               buffer: buf)
+        }
+        for round in 0..<5 {
+            var backend: MetalFlowBackend? = MetalFlowBackend()
+            do {
+                try backend!.prepare(InterpolationConfig(width: 640, height: 360,
+                                                         pixelFormat: .nv12,
+                                                         phases: [0.5], multiplier: 2))
+            } catch { throw XCTSkip("MetalFlow prepare 不可用: \(error)") }
+            let sem = DispatchSemaphore(value: 0)
+            let outs = backend!.dequeueOutputs(1)
+            XCTAssertEqual(outs.count, 1)
+            backend!.submit(InterpolationRequest(
+                previous: frame(id: 1, t: Double(round), luma: 40),
+                current: frame(id: 2, t: Double(round) + 1.0 / 30.0, luma: 200),
+                phases: [0.5], outputs: outs, blendOnly: round % 2 == 0)) { _ in
+                sem.signal()
+            }
+            // 不等完成立刻拆管线并释放 backend（模拟重规划重建）
+            backend!.teardown()
+            backend = nil
+            XCTAssertEqual(sem.wait(timeout: .now() + 5), .success,
+                           "第 \(round) 轮 teardown 后 completion 必须回调")
+        }
+    }
 }

@@ -4,6 +4,19 @@ import Foundation
 import Metal
 import VideoToolbox
 
+/// CVMetalTexture 与其 texture cache 的保活盒。
+/// 2027-01-02 19:17 崩溃实锤：管线重建（帧率重规划）时旧 backend 被释放、
+/// textureCache 先死，在途 warp 命令完成回调再释放 alive 纹理数组 →
+/// CVMetalTextureCache::bufferBackingNotInUse 向已释放的 cache 追加 → SIGSEGV。
+/// 本盒把纹理与 cache 绑在一起，deinit 先清纹理（此时 cache 仍被 self 持有），
+/// 保证纹理 finalize 时 cache 一定活着。异步完成回调只捕获本盒即可。
+public final class CVTextureAliveBox {
+    public var textures: [CVMetalTexture] = []
+    private let cache: CVMetalTextureCache?
+    public init(cache: CVMetalTextureCache?) { self.cache = cache }
+    deinit { textures.removeAll() }
+}
+
 /// P2：VTOpticalFlow（1080p 光流）+ 自研 Metal warp_blend（4K 合成）。
 /// 实测：光流 1080p ≈12.5ms / 4K ≈37.4ms；warp 4K ≈1.1ms/相位。
 public final class MetalFlowBackend: InterpolationBackend {
@@ -60,13 +73,32 @@ public final class MetalFlowBackend: InterpolationBackend {
     private let inflightCond = NSCondition()
     private var inFlight = 0
     private var tearingDown = false
+    /// 管线代次：teardown/prepare 各 +1。旧代次的在途请求在阶段边界
+    /// 自行失败退出，不混入新管线的 config/cache（重建竞态防护）。
+    private var generation = 0
+
+    private func isCurrent(_ gen: Int) -> Bool {
+        inflightCond.lock(); defer { inflightCond.unlock() }
+        return gen == generation && !tearingDown
+    }
 
     public init() {}
 
     // MARK: - prepare
 
     public func prepare(_ cfg: InterpolationConfig) throws {
-        inflightCond.lock(); tearingDown = false; inFlight = 0; inflightCond.unlock()
+        // 重用同一实例 prepare 时先等在途请求收尾（上限 0.5s）；
+        // 旧版直接 inFlight=0 清零，teardown 的等待被绕过、旧请求与新管线竞态。
+        // 超时也不崩：旧请求的纹理由 CVTextureAliveBox 保活、代次守卫让其退出。
+        inflightCond.lock()
+        tearingDown = true
+        generation += 1
+        let prepDeadline = Date().addingTimeInterval(0.5)
+        while inFlight > 0 && Date() < prepDeadline {
+            if !inflightCond.wait(until: prepDeadline) { break }
+        }
+        tearingDown = false
+        inflightCond.unlock()
         guard cfg.pixelFormat == .nv12 || cfg.pixelFormat == .p010 else {
             throw FLError.backendUnsupported(.metalFlow, "仅支持 NV12 / P010 输入")
         }
@@ -156,6 +188,7 @@ public final class MetalFlowBackend: InterpolationBackend {
     public func teardown() {
         inflightCond.lock()
         tearingDown = true
+        generation += 1
         let deadline = Date().addingTimeInterval(0.5)
         while inFlight > 0 && Date() < deadline {
             if !inflightCond.wait(until: deadline) { break }
@@ -203,29 +236,40 @@ public final class MetalFlowBackend: InterpolationBackend {
             completion(.failure(.backendFailed(.metalFlow, -1, "outputs/phases 不一致")))
             return
         }
+        // 在途计数覆盖 submit→最终 completion 全程（旧版 convert 完成才 +1、
+        // warp 开始前就 -1，teardown 等不到 convert/warp 在途 → 重建释放 cache 崩溃）。
+        inflightCond.lock()
+        if tearingDown {
+            inflightCond.unlock()
+            completion(.failure(.backendFailed(.metalFlow, -9, "tearing down")))
+            return
+        }
+        inFlight += 1
+        let gen = generation
+        inflightCond.unlock()
+        let doneLock = NSLock()
+        var doneCalled = false
+        let done: (Result<InterpolationResult, FLError>) -> Void = { [weak self] result in
+            doneLock.lock()
+            if doneCalled { doneLock.unlock(); return }
+            doneCalled = true
+            doneLock.unlock()
+            self?.finishInFlight()
+            completion(result)
+        }
         if request.blendOnly {
             // 切镜/积压混合（SVP Blend adjacent）：跳过 RGBA 转换与
             // VTOpticalFlow（省大头算力），着色器 blendOnly 分支同点
             // mix(F0,F1,t)；fwd/bwd 传空 flow 缓冲占位（着色器早期
             // 返回不采样）。inFlight/teardown 语义与正常路径一致：
             // teardown 会等本请求完成（上限 0.5s），completion 必回调。
-            inflightCond.lock()
-            if tearingDown {
-                inflightCond.unlock()
-                completion(.failure(.backendFailed(.metalFlow, -9, "tearing down")))
-                return
-            }
-            inFlight += 1
-            inflightCond.unlock()
             guard let fwd = Self.makeBuffer(flowDestAttrs),
                   let bwd = Self.makeBuffer(flowDestAttrs) else {
-                finishInFlight()
-                completion(.failure(.backendFailed(.metalFlow, -5, "blend flow buffer nil")))
+                done(.failure(.backendFailed(.metalFlow, -5, "blend flow buffer nil")))
                 return
             }
-            warp(request: request, fwd: fwd, bwd: bwd, warpPipeline: warpPipeline) { [weak self] result in
-                self?.finishInFlight()
-                completion(result)
+            warp(request: request, fwd: fwd, bwd: bwd, warpPipeline: warpPipeline) { result in
+                done(result)
             }
             return
         }
@@ -237,35 +281,41 @@ public final class MetalFlowBackend: InterpolationBackend {
         cacheLock.unlock()
         guard let rgbaCur = Self.makeBuffer(rgbaPool),
               let rgbaPrev = cachedPrev ?? Self.makeBuffer(rgbaPool) else {
-            completion(.failure(.backendFailed(.metalFlow, -2, "rgba buffer nil")))
+            done(.failure(.backendFailed(.metalFlow, -2, "rgba buffer nil")))
             return
         }
 
         // 1) NV12 → RGBAh（可能缩放到 flow 输入尺寸）
         guard let cb = queue.makeCommandBuffer() else {
-            completion(.failure(.backendFailed(.metalFlow, -3, "command buffer nil"))); return
+            done(.failure(.backendFailed(.metalFlow, -3, "command buffer nil"))); return
         }
         var alive: [CVMetalTexture] = []
+        let aliveBox = CVTextureAliveBox(cache: textureCache)
         if is10Bit {
             guard let prevSrc = p010Textures(request.previous.buffer, config.width, config.height, &alive),
                   let curSrc = p010Textures(request.current.buffer, config.width, config.height, &alive),
                   let p010Pipeline else {
-                completion(.failure(.backendFailed(.metalFlow, -4, "p010 texture nil"))); return
+                done(.failure(.backendFailed(.metalFlow, -4, "p010 texture nil"))); return
             }
             if cachedPrev == nil { encodeRGBA(src: prevSrc, dst: rgbaPrev, pipeline: p010Pipeline, cb: cb, alive: &alive) }
             encodeRGBA(src: curSrc, dst: rgbaCur, pipeline: p010Pipeline, cb: cb, alive: &alive)
         } else {
             guard let prevSrc = nv12Textures(request.previous.buffer, config.width, config.height, &alive),
                   let curSrc = nv12Textures(request.current.buffer, config.width, config.height, &alive) else {
-                completion(.failure(.backendFailed(.metalFlow, -4, "nv12 texture nil"))); return
+                done(.failure(.backendFailed(.metalFlow, -4, "nv12 texture nil"))); return
             }
             if cachedPrev == nil { encodeRGBA(src: prevSrc, dst: rgbaPrev, pipeline: rgbaPipeline, cb: cb, alive: &alive) }
             encodeRGBA(src: curSrc, dst: rgbaCur, pipeline: rgbaPipeline, cb: cb, alive: &alive)
         }
         // convert 异步完成后再提交光流：不在采集线程 waitUntilCompleted 同步等 GPU，
         // 省唤醒延迟且采集线程立即返回（在途把关由调度器 pendingRequests 负责）。
-        cb.addCompletedHandler { [self, alive] _ in
-        _ = alive
+        aliveBox.textures = alive
+        cb.addCompletedHandler { [self, aliveBox] _ in
+        _ = aliveBox
+        guard isCurrent(gen) else {
+            done(.failure(.backendFailed(.metalFlow, -9, "tearing down")))
+            return
+        }
         let convertMs = (MonotonicClock.now() - tSubmit) * 1000
         cacheLock.lock()
         cachedRGBA = rgbaCur
@@ -281,29 +331,24 @@ public final class MetalFlowBackend: InterpolationBackend {
               let params = VTOpticalFlowParameters(sourceFrame: pf, nextFrame: cf,
                                                     submissionMode: .sequential,
                                                     destinationOpticalFlow: flow) else {
-            completion(.failure(.backendFailed(.metalFlow, -5, "flow params nil"))); return
+            done(.failure(.backendFailed(.metalFlow, -5, "flow params nil"))); return
         }
-        inflightCond.lock()
-        if tearingDown {
-            inflightCond.unlock()
-            completion(.failure(.backendFailed(.metalFlow, -9, "tearing down")))
-            return
-        }
-        inFlight += 1
-        inflightCond.unlock()
 
         let tFlow = MonotonicClock.now()
         flowProcessor.process(parameters: params) { [weak self] _, err in
             // 弱引用已释放也必须回调失败：丢回调会让调度器 pending 永不清空、
             // 此后每一对都跳过插帧（调度器另有过期回收兜底）。
             guard let self else {
-                completion(.failure(.backendFailed(.metalFlow, -13, "backend released")))
+                done(.failure(.backendFailed(.metalFlow, -13, "backend released")))
                 return
             }
             let flowMs = (MonotonicClock.now() - tFlow) * 1000
-            self.finishInFlight()
+            guard self.isCurrent(gen) else {
+                done(.failure(.backendFailed(.metalFlow, -9, "tearing down")))
+                return
+            }
             if let err = err as NSError? {
-                completion(.failure(.backendFailed(.metalFlow, Int32(err.code), err.localizedDescription)))
+                done(.failure(.backendFailed(.metalFlow, Int32(err.code), err.localizedDescription)))
                 return
             }
             if self.debugDumpFlow { self.dumpFlow(fwd: fwd, bwd: bwd) }
@@ -323,7 +368,7 @@ public final class MetalFlowBackend: InterpolationBackend {
                     }
                     self.cacheLock.unlock()
                 }
-                completion(result)
+                done(result)
             }
         }
         }
@@ -342,6 +387,7 @@ public final class MetalFlowBackend: InterpolationBackend {
             completion(.failure(.backendFailed(.metalFlow, -7, "cb nil"))); return
         }
         var alive: [CVMetalTexture] = []
+        let aliveBox = CVTextureAliveBox(cache: textureCache)
         // ★ 10-bit（P010）输入必须用 r16Unorm / rg16Unorm 的平面纹理：
         //   之前这里无条件用 nv12Textures（8-bit r8Unorm）→ 值域 0..255 被 ×1023 → 10-bit 输出全是垃圾
         //   （PSNR 13 dB，2027-01-01 P1-1 修）
@@ -359,8 +405,9 @@ public final class MetalFlowBackend: InterpolationBackend {
         let scaleX = Float(outW) / Float(max(1, flowW))
         let scaleY = Float(outH) / Float(max(1, flowH))
 
+        aliveBox.textures = alive
         if is10Bit { warp10(request: request, fwd: fwd, bwd: bwd, prev: prev, cur: cur, fwdT: fwdT, bwdT: bwdT,
-                            scaleX: scaleX, scaleY: scaleY, queue: queue, device: device, alive: alive, completion: completion); return }
+                            scaleX: scaleX, scaleY: scaleY, queue: queue, device: device, aliveBox: aliveBox, completion: completion); return }
 
         // P0 #1：全分辨率 flow 细化（只对不一致像素做局部搜索）
         var fwdUse = fwdT
@@ -420,8 +467,8 @@ public final class MetalFlowBackend: InterpolationBackend {
         }
         // 异步完成回调代替 waitUntilCompleted：帧就绪时刻不变，省 VT 回调线程同步唤醒
         let ow = outW, oh = outH
-        cb.addCompletedHandler { [alive] _ in
-            _ = alive
+        cb.addCompletedHandler { [aliveBox] _ in
+            _ = aliveBox
             let outFormat = VideoFormat(width: ow, height: oh,
                                         nominalFPS: request.current.format.nominalFPS,
                                         pixelFormat: .bgra8, color: request.current.format.color)
@@ -484,7 +531,7 @@ public final class MetalFlowBackend: InterpolationBackend {
                         prev: (y: MTLTexture, uv: MTLTexture), cur: (y: MTLTexture, uv: MTLTexture),
                         fwdT: MTLTexture, bwdT: MTLTexture,
                         scaleX: Float, scaleY: Float, queue: MTLCommandQueue, device: MTLDevice,
-                        alive: [CVMetalTexture],
+                        aliveBox: CVTextureAliveBox,
                         completion: @escaping (Result<InterpolationResult, FLError>) -> Void) {
         guard let config, let warp10Pipeline else {
             completion(.failure(.backendFailed(.metalFlow, -11, "warp10 state"))); return
@@ -520,8 +567,8 @@ public final class MetalFlowBackend: InterpolationBackend {
             _ = i
         }
         let ow = outW, oh = outH
-        cb.addCompletedHandler { [alive] _ in
-            _ = alive
+        cb.addCompletedHandler { [aliveBox] _ in
+            _ = aliveBox
             let outFormat = VideoFormat(width: ow, height: oh,
                                         nominalFPS: request.current.format.nominalFPS,
                                         pixelFormat: .p010, color: request.current.format.color)

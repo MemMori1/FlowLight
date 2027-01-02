@@ -245,6 +245,11 @@ final class MetalPreviewView: NSView, CAMetalDisplayLinkDelegate {
 
     private func draw(_ frame: FramePacket, into target: MTLTexture, cb: MTLCommandBuffer) {
         guard let cache = textureCache else { return }
+        // CVMetalTexture 必须活到 GPU 用完：旧版 yRef/uvRef 是局部变量，
+        // draw 返回即释放、backing 回池可能被复用（画面闪烁/垃圾），
+        // cache 若先于纹理释放还会崩（见 CVTextureAliveBox 注释）。
+        let aliveBox = CVTextureAliveBox(cache: cache)
+        cb.addCompletedHandler { [aliveBox] _ in _ = aliveBox }
         var src: MTLTexture?
         let sw = frame.format.width, sh = frame.format.height
         let rect = cropRect.map { CropGeometry.clampedEven($0, sourceWidth: sw, sourceHeight: sh) }
@@ -270,6 +275,7 @@ final class MetalPreviewView: NSView, CAMetalDisplayLinkDelegate {
             guard let yRef, let uvRef,
                   let yTex = CVMetalTextureGetTexture(yRef),
                   let uvTex = CVMetalTextureGetTexture(uvRef) else { enc.endEncoding(); return }
+            aliveBox.textures.append(contentsOf: [yRef, uvRef])
             enc.setRenderPipelineState(pipeline)
             enc.setFragmentTexture(yTex, index: 0)
             enc.setFragmentTexture(uvTex, index: 1)
@@ -287,6 +293,7 @@ final class MetalPreviewView: NSView, CAMetalDisplayLinkDelegate {
             CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, frame.buffer, nil, .rg16Unorm, w / 2, h / 2, 1, &uvRef)
             guard let yRef, let uvRef, let yTex = CVMetalTextureGetTexture(yRef),
                   let uvTex = CVMetalTextureGetTexture(uvRef) else { return }
+            aliveBox.textures.append(contentsOf: [yRef, uvRef])
             // HDR 线性链路：drawable 已是 rgba16Float 时，P010 → 线性 rgba16Float 中间纹理，
             // 再走公共路径（MetalFX linear 超分 / 线性采样兜底），高光 >1.0 保留到 EDR。
             // 中间纹理或管线不可用 → 落回 bgra8 路径（画面钳制但不黑屏）。
@@ -358,6 +365,7 @@ final class MetalPreviewView: NSView, CAMetalDisplayLinkDelegate {
             CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, frame.buffer, nil,
                                                       .bgra8Unorm, frame.format.width, frame.format.height, 0, &ref)
             guard let ref, let tex = CVMetalTextureGetTexture(ref) else { return }
+            aliveBox.textures.append(ref)
             if cropping {
                 // 插帧输出 BGRA 是全幅：裁剪拷贝到裁剪尺寸中间纹理再走公共路径
                 guard let pipelineBGRA,

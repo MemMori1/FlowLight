@@ -5,13 +5,13 @@
 #   - 已验证什么 → verified（带命令 + 数字 + 日期）
 #   - 进行中 / 下一步 → next
 #   - 已知问题 / 踩过的坑 → known_issues / pitfalls（后来者别再踩）
-# 更新时间：2027-01-02 19:12 (+08:00)（字幕锁定第三轮 v0.15.7）
+# 更新时间：2027-01-02 19:23 (+08:00)（崩溃修复 v0.15.8）
 # ============================================================================
 
 meta:
   project: FlowLight（流光）— Mac 实时采集 · 插帧 · 超分 · 录制
-  updated_at: "2027-01-02T19:05:00+08:00"
-  updated_by: 缪 / Muse（01-02 全天迭代至 v0.15.7 字幕锁定第三轮）
+  updated_at: "2027-01-02T19:23:00+08:00"
+  updated_by: 缪 / Muse（01-02 全天迭代至 v0.15.8 崩溃修复）
   workspace: /Volumes/其它/streaming
   code_root: /Volumes/其它/streaming/FlowLight
   docs:
@@ -31,7 +31,7 @@ meta:
 howto:
   env: "export CLANG_MODULE_CACHE_PATH=/tmp/mc SWIFT_MODULECACHE_PATH=/tmp/sc"
   build: "cd FlowLight && swift build --disable-sandbox --scratch-path /tmp/fl-build"
-  test: "swift test --disable-sandbox --scratch-path /tmp/fl-build   # 158 tests（v0.15.7）"
+  test: "swift test --disable-sandbox --scratch-path /tmp/fl-build   # 159 tests（v0.15.8）"
   run_app: "/tmp/fl-build/debug/FlowLight   # 或 swift run FlowLight"
   bench: "/tmp/fl-build/debug/flowlight-bench <cmd>"
   bench_cmds:
@@ -193,7 +193,7 @@ verified:
   - { date: "2027-01-01", item: "吞吐 60→120", result: "LLFI 14.2ms / MetalFlow 4K 24ms vs 预算 8.33ms → 不可行（已自动直通保护）", cmd: "flowlight-bench rate" }
   - { date: "2027-01-01", item: "刷新率匹配", result: "4K@160Hz 可选 30/50/60/120/144/160；目标 30/60→120Hz，24→144Hz", cmd: "flowlight-bench modes" }
 
-  - { date: "2027-01-02", item: "单测", result: "158 tests, 0 failures（v0.15.7，新增噪声字幕全锁/行内填满/跨帧保持3例）", cmd: "swift test" }
+  - { date: "2027-01-02", item: "单测", result: "159 tests, 0 failures（v0.15.8，新增teardown+释放backend在途不崩回归1例）", cmd: "swift test" }
   - { date: "2027-01-02", item: "Infuse 24fps 电影源", result: "识别23.976重规划3x→72fps，p50约25ms；全屏周期突降/卡顿经diagnostics.log定位三轮修复至v0.15.6，待用户全屏复验", cmd: "diagnostics.log" }
   - { date: "2027-01-02", item: "RIFE 推理 M4", result: "640x384 ANE p50 19.2ms / 768x448 28.1ms；960现成版49.2ms超预算不用", cmd: "bench / docs/RIFE.md" }
   - { date: "2027-01-02", item: "滤镜着色器", result: "2560x1440 p50 0.68ms / 4K 1.02ms", cmd: "bench" }
@@ -273,6 +273,7 @@ pitfalls:
   - "★ ad-hoc签名每次打包cdhash变致屏幕录制TCC授权反复失效；必须稳定证书签名，锁屏时keychain锁住签不了"
   - "★ RIFE模型输出fp16按fp32读会越界崩溃(EXC_BAD_ACCESS)；按dataType区分读"
   - "看门狗降级要加p50预算门：源交付塌陷时p50稳也误降倍率出帧腰斩，降倍率治不了源塌陷"
+  - "★ CVMetalTexture 必须与 textureCache 同生共死：管线重建释放旧 backend 后，在途命令完成回调释放纹理 → bufferBackingNotInUse 向已死 cache 追加 → SIGSEGV（2027-01-02 19:17 v0.15.7 崩溃，帧率重规划触发）。→ 纹理+cache 绑 CVTextureAliveBox（deinit 先清纹理）；inFlight 计数覆盖 submit→completion 全程；teardown/prepare 递增 generation，旧代次请求阶段边界自行退出。预览 draw 的 yRef/uvRef 同理保活到 GPU 完成"
 
 changelog:
   - date: "2027-01-01"
@@ -391,8 +392,16 @@ changelog:
       - "RIFE mask：容差4-20、邻域±5/7、阈值放宽、硬化255、字幕行内首尾整段填满、膨胀2圈、跨帧衰减保持x0.65防逐对开关；亮度预计算抵消采样增加"
       - "验证：158 tests全过；bench quality字幕带场景4 t=0.5 36.23dB(前34.95)；稳定签名v0.15.7 build157装/Applications单实例preflight=true。未验证：Infuse真源字幕还闪不闪待用户重选源全屏看（重启后源回测试图案）"
 
+  - date: "2027-01-02"
+    summary: "崩溃修复 v0.15.8：19:17 全屏看电影时闪退（v0.15.7）"
+    items:
+      - "崩溃日志 FlowLight-2027-01-02-191747.ips：EXC_BAD_ACCESS null，Metal 完成队列释放 alive 纹理数组 → CVMetalTextureCache::bufferBackingNotInUse → CFArrayAppendValue。diagnostics.log 显示崩前 3 秒 rateReplan 25→23.976 触发管线重建"
+      - "根因：重建 teardown+backend=nil 释放旧 MetalFlowBackend 及其 textureCache，但在途 warp 命令完成回调才释放 CVMetalTexture，向已释放 cache 追加 backing。inFlight 旧计数 convert 完成才+1、warp 前就-1，teardown 等不到；prepare 还直接 inFlight=0 清零"
+      - "修复：CVTextureAliveBox 纹理+cache 绑一起（deinit 先清纹理）；submit 在途计数全程+done 只回调一次；generation 代次守卫旧请求退出；prepare 先等在途收尾。预览 MetalPreviewView draw 纹理同理保活到 GPU 完成（旧版局部变量 draw 返回即释放、backing 回池复用）"
+      - "验证：159 tests 全过（新增提交后立刻 teardown+释放 backend×5 轮必回调不崩）；稳定签名 v0.15.8 build38 装 /Applications 单实例 pid89353 preflight=true。未验证：用户重选 Infuse 全屏长时间看是否再崩（帧率 24/25 仍会重规划，靠保活盒兜底）"
+
 next:
-  - { id: 1, prio: P1, item: "用户复验 v0.15.7：Infuse重选源全屏看底部字幕还闪不闪(RIFE 2x与光流3x各看)+卡顿/出帧72；还闪/还卡读diagnostics.log" }
+  - { id: 1, prio: P1, item: "用户复验 v0.15.8：Infuse重选源全屏看还崩不崩+底部字幕闪不闪(RIFE 2x与光流3x各看)+卡顿/出帧72；出问题读diagnostics.log与DiagnosticReports最新ips" }
   - { id: 2, prio: P1, item: "无纹理纯色物体的遮挡（光流固有短板）：确认接受，或加静态物体兜底" }
   - { id: 3, prio: P1, item: "soak 8h（现在 40 分钟已验证内存持平）" }
   - { id: 4, prio: P2, item: "P5 收尾：Developer ID 签名 + notarytool 公证（需证书）、DMG、兼容矩阵（M1–M4 / macOS 26.x）、Beta" }
@@ -403,5 +412,5 @@ files_hint:
   kit: "Sources/FlowLightKit/{Core,Scheduling,Capability,Capture,Interpolation,Upscaling,Audio,Recording,Settings,Diagnostics}"
   app: "Sources/FlowLightApp/{AppDelegate,AppModel,RootView,MetalPreviewView,PipelineCoordinator,HUDView,ShaderSource,main}"
   bench: "Sources/FlowLightBench/main.swift"
-  tests: "Tests/FlowLightTests（158，v0.15.7）"
+  tests: "Tests/FlowLightTests（159，v0.15.8）"
   docs_scripts: ".build/md2docx.py（md → docx 排版脚本，用 --scratch 方式跑 python）"
