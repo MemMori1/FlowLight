@@ -132,6 +132,16 @@ final class AppModel: ObservableObject {
     @Published var recordBitrate: Int = 60 {
         didSet { if !suppress { onRecordBitrate?(recordBitrate) } }
     }
+    /// 回溯录制：开关 / 窗口秒数（30/60/120）/ 缓冲状态行
+    @Published var replayEnabled: Bool = false {
+        didSet { if !suppress { onReplayParams?() } }
+    }
+    @Published var replaySeconds: Int = 60 {
+        didSet { if !suppress { onReplayParams?() } }
+    }
+    @Published var replayStatus: String = ""
+    var onReplayParams: (() -> Void)?
+    var onSaveReplay: (() -> Void)?
     @Published var profileAutoApply: Bool = true {
         didSet { if !suppress { onProfileAutoApply?(profileAutoApply) } }
     }

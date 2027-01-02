@@ -77,6 +77,12 @@ final class PipelineCoordinator {
     private var currentVideoDelay: Double = 0
     private var planDelayMs: Double = 0
     var recordingCodec: Recorder.Codec = .hevc
+    // 回溯录制：常驻 HEVC 环形缓冲（码率封顶 30Mbps 防内存爆，120s ≈ 450MB 上限）
+    var replayEnabled = false
+    var replaySeconds = 60
+    private let replayBuffer = ReplayBuffer()
+    private var lastReplayMessage = ""
+    private var lastReplayMessageAt: Double = 0
     /// 自动分段（秒）；0 = 不分段。默认 10 分钟（崩溃最多丢一段）。
     var recordingSegmentSeconds: Double = 600
     var recordingBitrateMbps: Int = 60
@@ -109,7 +115,7 @@ final class PipelineCoordinator {
 
     func selectDisplay(_ display: SCDisplay) {
         stopCurrent()
-        if watchdogRestart { watchdogRestart = false } else { degradeLevel = 0; detectedSourceFPS = nil }
+        if watchdogRestart { watchdogRestart = false } else { degradeLevel = 0; detectedSourceFPS = nil; replayBuffer.clear() }
         let s = ScreenCaptureSource(display: display)
         let fmt = s.availableFormats[0]
         currentDeviceID = s.id
@@ -126,7 +132,7 @@ final class PipelineCoordinator {
 
     func selectWindow(_ window: SCWindow) {
         stopCurrent()
-        if watchdogRestart { watchdogRestart = false } else { degradeLevel = 0; detectedSourceFPS = nil }
+        if watchdogRestart { watchdogRestart = false } else { degradeLevel = 0; detectedSourceFPS = nil; replayBuffer.clear() }
         let s = WindowCaptureSource(window: window)
         let fmt = s.availableFormats[0]
         currentDeviceID = s.id
@@ -138,7 +144,7 @@ final class PipelineCoordinator {
 
     func selectDevice(_ dev: AVCaptureDevice) {
         stopCurrent()
-        if watchdogRestart { watchdogRestart = false } else { degradeLevel = 0; detectedSourceFPS = nil }
+        if watchdogRestart { watchdogRestart = false } else { degradeLevel = 0; detectedSourceFPS = nil; replayBuffer.clear() }
         restartAction = { [weak self] in self?.selectDevice(dev) }
         let s = UVCCaptureSource(device: dev)
         let pref = formatPreference?(dev.uniqueID)
@@ -155,7 +161,7 @@ final class PipelineCoordinator {
 
     func selectTestPattern(_ kind: TestPatternKind, reason: String = "手动选择", hdr: Bool = false) {
         stopCurrent()
-        if watchdogRestart { watchdogRestart = false } else { degradeLevel = 0; detectedSourceFPS = nil }
+        if watchdogRestart { watchdogRestart = false } else { degradeLevel = 0; detectedSourceFPS = nil; replayBuffer.clear() }
         restartAction = { [weak self] in self?.selectTestPattern(kind, reason: reason, hdr: hdr) }
         let s = TestPatternSource()
         let fmt = hdr ? s.availableFormats[4] : s.availableFormats[kind.formatIndex]
@@ -193,6 +199,7 @@ final class PipelineCoordinator {
             pipe?.push(samples)
             // P1-3：音频 PTS 用采集时刻对齐视频时间轴（不再从 0 开始数样本）
             self?.recorder?.appendAudio(samples, hostTime: host)
+            self?.replayBuffer.appendAudio(samples, hostTime: host)
         }
         do {
             try cap.start()
@@ -301,6 +308,7 @@ final class PipelineCoordinator {
         source.onFrame = { [weak self, weak sched] packet in
             sched?.submit(packet)
             self?.recorder?.append(packet)
+            if self?.recordSource == .capture { self?.replayBuffer.append(packet) }
         }
         do {
             try source.start(format: format)
@@ -311,6 +319,58 @@ final class PipelineCoordinator {
         ScreenPermissionDiagnostics.log(
             "pipeline src=\(sourceLabel) mode=\(modeLabel) plan=\(planLabel) degrade=\(degradeLevel) delayMs=\(Int(sched.delay * 1000))")
         startAudio(videoDelay: sched.delay)
+        applyReplayConfig()
+    }
+
+    /// 回溯缓冲配置：同格式只改窗口不清缓冲（看门狗重启/重规划不丢刚才的画面），
+    /// 格式变了重建。录制源决定喂采集帧还是显示帧，像素格式与普通录制同规则。
+    func applyReplayConfig() {
+        guard replayEnabled, let fmt = currentFormat else {
+            if !replayEnabled { replayBuffer.stop() }
+            return
+        }
+        let pf: PixelFormat = (recordSource == .display && modeLabel.contains("MetalFlow")) ? .bgra8 : fmt.pixelFormat
+        replayBuffer.configure(ReplayBuffer.Config(
+            width: fmt.width, height: fmt.height, fps: fmt.nominalFPS,
+            bitrateMbps: min(recordingBitrateMbps, 30),
+            windowSeconds: Double(replaySeconds), pixelFormat: pf))
+    }
+
+    /// 保存刚才的回溯片段到 ~/Movies/FlowLight/…_replay.mp4。
+    func saveReplay(completion: @escaping (Result<ReplayBuffer.SavedClip, FLError>) -> Void) {
+        guard replayEnabled else {
+            completion(.failure(.recordFailed("回溯录制没开（设置 → 录制 → 回溯录制）")))
+            return
+        }
+        replayBuffer.save(to: ReplayBuffer.defaultURL()) { [weak self] result in
+            DispatchQueue.main.async {
+                switch result {
+                case .success(let clip):
+                    self?.lastReplayMessage = String(
+                        format: "回溯已保存 %@（%.0f 秒 · %.0f MB）",
+                        clip.url.lastPathComponent, clip.seconds, Double(clip.bytes) / 1_048_576)
+                    NSLog("FlowLight: %@", self?.lastReplayMessage ?? "")
+                case .failure(let e):
+                    self?.lastReplayMessage = FLErrorText.message(e)
+                    NSLog("FlowLight: 回溯保存失败 %@", self?.lastReplayMessage ?? "")
+                }
+                self?.lastReplayMessageAt = MonotonicClock.now()
+                completion(result)
+            }
+        }
+    }
+
+    func replayStatusText() -> String {
+        guard replayEnabled else { return "" }
+        let st = replayBuffer.status()
+        var text = st.isActive
+            ? String(format: "回溯缓冲 %.0f/%d 秒 · %.0f MB",
+                     st.bufferedSeconds, replaySeconds, Double(st.bytes) / 1_048_576)
+            : "回溯缓冲未启动"
+        if !lastReplayMessage.isEmpty, MonotonicClock.now() - lastReplayMessageAt < 15 {
+            text += " · " + lastReplayMessage
+        }
+        return text
     }
 
     /// 返回后端 + 首槽余量（按后端实测延迟，见 PhaseMath.metalFlowHeadroom）。
@@ -362,11 +422,12 @@ final class PipelineCoordinator {
 
     func nextFrame(forTarget target: Double) -> FramePacket? {
         guard let f = scheduler?.nextFrame(forTarget: target) else { return nil }
-        if recorder != nil, recordSource == .display {
+        if recordSource == .display, recorder != nil || replayBuffer.isActive {
             let key = "\(f.id)-\(f.pts.value)-\(f.flags.rawValue)"
             if key != lastRecordedKey {
                 lastRecordedKey = key
                 recorder?.append(f)
+                replayBuffer.append(f)
             }
         }
         return f
@@ -541,6 +602,7 @@ final class PipelineCoordinator {
                           gpuMs, ProcessMetrics.cpuPercent(), ProcessMetrics.footprintMB(),
                           presentP50)
         var text = recorder == nil ? base : base + "\n" + recordingLine()
+        if replayEnabled { text += "\n  " + replayStatusText() }
         if let notice = noticeLabel { text += "\n" + notice }
         return text
     }

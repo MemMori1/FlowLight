@@ -11,7 +11,7 @@ final class GlobalHotkeys {
     var onAction: ((String) -> Void)?
     private var refs: [String: EventHotKeyRef] = [:]
     private var handler: EventHandlerRef?
-    private static let actions = ["interp", "record", "screenshot", "fullscreen"]
+    private static let actions = ["interp", "record", "screenshot", "fullscreen", "replay"]
 
     /// 按绑定表重新注册全部；返回注册失败的 action。
     @discardableResult
@@ -53,7 +53,7 @@ final class GlobalHotkeys {
                               EventParamType(typeEventHotKeyID), nil,
                               MemoryLayout<EventHotKeyID>.size, nil, &hotKeyID)
             let owner = Unmanaged<GlobalHotkeys>.fromOpaque(userData).takeUnretainedValue()
-            let actions = ["interp", "record", "screenshot", "fullscreen"]
+            let actions = ["interp", "record", "screenshot", "fullscreen", "replay"]
             let idx = Int(hotKeyID.id) - 1
             guard actions.indices.contains(idx) else { return OSStatus(eventNotHandledErr) }
             let action = actions[idx]

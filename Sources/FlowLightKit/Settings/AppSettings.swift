@@ -70,7 +70,23 @@ public struct RecordingSettings: Codable, Sendable, Equatable {
     public var bitrateMbps: Int = 60
     public var includeAudio: Bool = true
     public var source: String = "capture"
+    /// 回溯录制：常驻编码环形缓冲，热键保存最近 N 秒。默认关（常驻编码有 CPU/内存代价）。
+    public var replayEnabled: Bool = false
+    public var replaySeconds: Int = 60   // 30 / 60 / 120
     public init() {}
+    // 逐字段 decodeIfPresent：旧 settings.json 没有回溯字段，用默认不丢整份设置
+    private enum CodingKeys: String, CodingKey {
+        case codec, bitrateMbps, includeAudio, source, replayEnabled, replaySeconds
+    }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        codec = (try c.decodeIfPresent(String.self, forKey: .codec)).flatMap(Codec.init(rawValue:)) ?? .hevc10
+        bitrateMbps = try c.decodeIfPresent(Int.self, forKey: .bitrateMbps) ?? 60
+        includeAudio = try c.decodeIfPresent(Bool.self, forKey: .includeAudio) ?? true
+        source = try c.decodeIfPresent(String.self, forKey: .source) ?? "capture"
+        replayEnabled = try c.decodeIfPresent(Bool.self, forKey: .replayEnabled) ?? false
+        replaySeconds = try c.decodeIfPresent(Int.self, forKey: .replaySeconds) ?? 60
+    }
 }
 
 /// P1-2：HDR → SDR 色调映射设置
@@ -122,17 +138,23 @@ public struct ShortcutSettings: Codable, Sendable, Equatable {
     public var toggle: String = "⌥⌘S"
     public var hud: String = "⌥⌘H"
     public var screenshot: String = "⌥⌘P"
-    /// 全局热键（后台可用）：action → 绑定。action: interp / record / screenshot / fullscreen
+    /// 全局热键（后台可用）：action → 绑定。action: interp / record / screenshot / fullscreen / replay
     public var globalEnabled: Bool = true
     public var bindings: [String: HotkeyBinding] = ShortcutSettings.defaultBindings
+    /// 回溯热键默认绑定只种一次：旧版设置没有 replay 键，种上 ⌥⌘B；
+    /// 用户之后清除不会在下次启动被种回来。
+    public var replayBindingSeeded: Bool = true
     public init() {}
     public static let defaultBindings: [String: HotkeyBinding] = [
         "interp": HotkeyBinding(keyCode: 34, modifiers: HotkeyBinding.option | HotkeyBinding.cmd, display: "⌥⌘I"),
         "record": HotkeyBinding(keyCode: 15, modifiers: HotkeyBinding.option | HotkeyBinding.cmd, display: "⌥⌘R"),
         "screenshot": HotkeyBinding(keyCode: 35, modifiers: HotkeyBinding.option | HotkeyBinding.cmd, display: "⌥⌘P"),
         "fullscreen": HotkeyBinding(keyCode: 3, modifiers: HotkeyBinding.option | HotkeyBinding.cmd, display: "⌥⌘F"),
+        "replay": HotkeyBinding(keyCode: 11, modifiers: HotkeyBinding.option | HotkeyBinding.cmd, display: "⌥⌘B"),
     ]
-    private enum CodingKeys: String, CodingKey { case toggle, hud, screenshot, globalEnabled, bindings }
+    private enum CodingKeys: String, CodingKey {
+        case toggle, hud, screenshot, globalEnabled, bindings, replayBindingSeeded
+    }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         toggle = try c.decodeIfPresent(String.self, forKey: .toggle) ?? "⌥⌘S"
@@ -141,6 +163,13 @@ public struct ShortcutSettings: Codable, Sendable, Equatable {
         globalEnabled = try c.decodeIfPresent(Bool.self, forKey: .globalEnabled) ?? true
         bindings = try c.decodeIfPresent([String: HotkeyBinding].self, forKey: .bindings)
             ?? ShortcutSettings.defaultBindings
+        replayBindingSeeded = try c.decodeIfPresent(Bool.self, forKey: .replayBindingSeeded) ?? false
+        if !replayBindingSeeded {
+            if bindings["replay"] == nil {
+                bindings["replay"] = ShortcutSettings.defaultBindings["replay"]
+            }
+            replayBindingSeeded = true
+        }
     }
 }
 

@@ -107,7 +107,7 @@ extension SettingsTests {
         XCTAssertTrue(s.profileAutoApply)
         XCTAssertTrue(s.shortcuts.globalEnabled)
         XCTAssertEqual(s.shortcuts.bindings["interp"]?.display, "⌥⌘I")
-        XCTAssertEqual(s.shortcuts.bindings.count, 4)
+        XCTAssertEqual(s.shortcuts.bindings.count, 5)  // +replay 回溯保存
     }
     func testFiltersRoundTripAndOldJSONDefaults() throws {
         var s = AppSettings.default

@@ -137,6 +137,25 @@ struct SettingsView: View {
                     Button("截图（当前帧）") { model.onScreenshot?() }
                 }
             }
+            Section("回溯录制") {
+                Toggle("启用回溯录制", isOn: $model.replayEnabled)
+                    .toggleStyle(.switch).controlSize(.mini)
+                Picker("保存最近", selection: $model.replaySeconds) {
+                    Text("30 秒").tag(30)
+                    Text("60 秒").tag(60)
+                    Text("120 秒").tag(120)
+                }
+                .disabled(!model.replayEnabled)
+                HStack {
+                    Button("保存刚才片段") { model.onSaveReplay?() }
+                        .disabled(!model.replayEnabled)
+                    if !model.replayStatus.isEmpty {
+                        Text(model.replayStatus).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                Text("常驻 HEVC 编码环形缓冲（码率封顶 30Mbps），按全局热键 \(model.hotkeyBindings["replay"]?.display ?? "⌥⌘B") 一键保存刚才的画面到 ~/Movies/FlowLight。120 秒约占 450MB 内存；片段首帧为关键帧，实际时长可能多约 2 秒。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
         }
     }
 
@@ -204,6 +223,7 @@ struct SettingsView: View {
                 hotkeyRow("开始 / 停止录制", action: "record")
                 hotkeyRow("截图", action: "screenshot")
                 hotkeyRow("全屏", action: "fullscreen")
+                hotkeyRow("保存回溯片段", action: "replay")
                 Text("点热键按钮后按下新组合键（需带 ⌘/⌥/⌃）；Esc 取消。窗口内快捷键 ⌘. 控制、⌘I 读数、⌘R 录制、⌘⇧S 截图不变。")
                     .font(.caption).foregroundStyle(.secondary)
             }

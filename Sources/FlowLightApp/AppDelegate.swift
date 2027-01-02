@@ -106,6 +106,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             model.preferHDR = settings.preferHDR
             model.audioEnabled = settings.audio.enabled
             model.recordBitrate = settings.recording.bitrateMbps
+            model.replayEnabled = settings.recording.replayEnabled
+            model.replaySeconds = settings.recording.replaySeconds
             model.profileAutoApply = settings.profileAutoApply
             model.globalHotkeysEnabled = settings.shortcuts.globalEnabled
             model.hotkeyBindings = self.settings.shortcuts.bindings
@@ -149,6 +151,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         coordinator.recordingCodec = Self.recorderCodec(settings.recording.codec)
         coordinator.audioEnabled = settings.audio.enabled
         coordinator.recordingBitrateMbps = settings.recording.bitrateMbps
+        coordinator.replayEnabled = settings.recording.replayEnabled
+        coordinator.replaySeconds = settings.recording.replaySeconds
+        // 冒烟覆盖：FL_REPLAY=1 启动即开回溯（不落盘，见 saveSettings）
+        if ProcessInfo.processInfo.environment["FL_REPLAY"] != nil {
+            coordinator.replayEnabled = true
+            model.setWithoutCallbacks { model.replayEnabled = true }
+            NSLog("FlowLight: FL_REPLAY=1（冒烟覆盖）")
+        }
         applySettingsToCoordinator()
         registerGlobalHotkeys()
         // 冒烟覆盖：FL_INTERP=auto|adaptive|off|x2|x3|x4 启动即切插帧模式（不落盘，见 saveSettings）
@@ -221,6 +231,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if env["FL_AUTODIAG"] != nil {
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in self?.exportDiagnostics() }
         }
+        if env["FL_AUTOREPLAY"] != nil {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 9.0) { [weak self] in
+                self?.coordinator.saveReplay { result in
+                    switch result {
+                    case .success(let clip):
+                        NSLog("FlowLight: auto-replay done %@ %.1fs %lld bytes",
+                              clip.url.path, clip.seconds, clip.bytes)
+                    case .failure(let e):
+                        NSLog("FlowLight: auto-replay failed %@", FLErrorText.message(e))
+                    }
+                }
+            }
+        }
         if env["FL_AUTOSHOT"] != nil {
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in self?.screenshot() }
         }
@@ -284,8 +307,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         model.onRecordBitrate = { [weak self] v in
             self?.coordinator.recordingBitrateMbps = v
+            self?.coordinator.applyReplayConfig()
             self?.saveSettings()
         }
+        model.onReplayParams = { [weak self] in
+            guard let self else { return }
+            coordinator.replayEnabled = model.replayEnabled
+            coordinator.replaySeconds = model.replaySeconds
+            coordinator.applyReplayConfig()
+            saveSettings()
+        }
+        model.onSaveReplay = { [weak self] in self?.saveReplay() }
         model.onProfileAutoApply = { [weak self] _ in self?.saveSettings() }
         model.onProfileSaveCurrent = { [weak self] in self?.saveCurrentProfile() }
         model.onProfileDelete = { [weak self] key in
@@ -430,12 +462,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             case "record": toggleRecording()
             case "screenshot": screenshot()
             case "fullscreen": toggleFullScreen()
+            case "replay": saveReplay()
             default: break
             }
         }
         let failed = GlobalHotkeys.shared.register(bindings: settings.shortcuts.bindings,
                                                    enabled: settings.shortcuts.globalEnabled)
-        let names = ["interp": "切换插帧", "record": "录制", "screenshot": "截图", "fullscreen": "全屏"]
+        let names = ["interp": "切换插帧", "record": "录制", "screenshot": "截图", "fullscreen": "全屏", "replay": "回溯保存"]
         model.hotkeyStatus = failed.isEmpty ? "" :
             "这些热键被其他 App 占用，注册失败：" + failed.map { names[$0] ?? $0 }.joined(separator: "、")
     }
@@ -631,6 +664,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                                 gpuMs: preview.gpuMs(), presentP50: preview.presentLatencyP50())
         model.statusLine = text.replacingOccurrences(of: "\n", with: "  ·  ")
         model.isRecording = coordinator.isRecording
+        model.replayStatus = coordinator.replayStatusText()
         model.hdrChain = preview.hdrChainLabel
         ticks += 1
         if ticks % 2 == 0 { coordinator.watchdogTick() }   // FR-06 每秒一次
@@ -688,6 +722,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         main.addItem(recItem)
         let rec = NSMenu(title: "录制")
         addItem(to: rec, title: "开始 / 停止录制", action: #selector(toggleRecording), key: "r")
+        addItem(to: rec, title: "保存回溯片段", action: #selector(saveReplay), key: "b")
         rec.addItem(.separator())
         for (title, codec) in [("HEVC（默认）", Recorder.Codec.hevc), ("ProRes 422 HQ", .proRes422HQ), ("ProRes 422", .proRes422)] {
             let it = NSMenuItem(title: title, action: #selector(selectCodec(_:)), keyEquivalent: "")
@@ -803,6 +838,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         settings.preferHDR = model.preferHDR
         settings.audio.enabled = model.audioEnabled
         settings.recording.bitrateMbps = model.recordBitrate
+        if ProcessInfo.processInfo.environment["FL_REPLAY"] == nil {
+            settings.recording.replayEnabled = model.replayEnabled
+            settings.recording.replaySeconds = model.replaySeconds
+        }
         if ProcessInfo.processInfo.environment["FL_FILTER"] == nil {
             settings.filters.sharpenEnabled = model.sharpenEnabled
             settings.filters.sharpenStrength = model.sharpenStrength
@@ -1019,6 +1058,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let ok = coordinator.startRecording()
             NSLog("FlowLight: 录制 %@", ok ? "开始" : "启动失败")
         }
+    }
+
+    @objc private func saveReplay() {
+        coordinator.saveReplay { _ in }
     }
 
     @objc private func selectCodec(_ sender: NSMenuItem) {
