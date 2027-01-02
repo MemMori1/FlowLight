@@ -284,6 +284,30 @@ public struct SourceProfile: Codable, Sendable, Equatable {
     }
 }
 
+/// 上次选的源：启动默认恢复它（窗口源按应用名+标题匹配，窗口 id 变了也能找回；
+/// 找不到就空状态引导选源，不再回退测试图案）。
+public struct LastSourceSettings: Codable, Sendable, Equatable {
+    /// 源 id：uvc:<uniqueID> / screen:<displayID> / window:<windowID>
+    public var id: String = ""
+    /// 源标题（窗口源为「应用 · 标题」，空状态引导时显示上次源名）
+    public var title: String = ""
+    /// 窗口源的应用名（Infuse 等）；非窗口源为空
+    public var appName: String = ""
+    public init() {}
+    public init(id: String, title: String, appName: String) {
+        self.id = id; self.title = title; self.appName = appName
+    }
+    private enum CodingKeys: String, CodingKey { case id, title, appName }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        appName = try c.decodeIfPresent(String.self, forKey: .appName) ?? ""
+    }
+    /// 旧版测试图案 id 视为无上次源（测试图案已移除）
+    public var isUsable: Bool { !id.isEmpty && !id.hasPrefix("test:") }
+}
+
 public struct AdvancedSettings: Codable, Sendable, Equatable {
     public enum ForceBackend: String, Codable, Sendable { case auto, llfi, metalFlow, frc, passthrough }
     public var forceBackend: ForceBackend = .auto
@@ -311,6 +335,8 @@ public struct AppSettings: Codable, Sendable, Equatable {
     /// 裁剪（原始/自动黑边/16:9/4:3/全幅）与采集隐藏光标（屏幕/窗口源）
     public var cropMode: CropMode = .off
     public var hideCursor: Bool = true
+    /// 上次选的源，启动默认恢复；找不到显示空状态引导
+    public var lastSource = LastSourceSettings()
 
     public init() {}
 
@@ -318,7 +344,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
     private enum CodingKeys: String, CodingKey {
         case schemaVersion, showHUD, preferHDR, hdr, interpolation, upscale, filters, audio,
              recording, display, shortcuts, advanced, deviceProfiles, sourceProfiles, profileAutoApply,
-             cropMode, hideCursor
+             cropMode, hideCursor, lastSource
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -342,6 +368,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
         cropMode = (try c.decodeIfPresent(String.self, forKey: .cropMode))
             .flatMap(CropMode.init(rawValue:)) ?? .off
         hideCursor = try c.decodeIfPresent(Bool.self, forKey: .hideCursor) ?? true
+        lastSource = try c.decodeIfPresent(LastSourceSettings.self, forKey: .lastSource) ?? LastSourceSettings()
     }
 
     public static let `default` = AppSettings()

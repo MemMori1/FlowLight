@@ -28,6 +28,12 @@ struct RootView: View {
                 .background(Color.black)
                 .ignoresSafeArea()
 
+            // 空状态：没选源（上次源找不到/采集卡断开）时居中引导，不再回退测试图案。
+            // 常显不随 chrome 隐藏，免得黑屏不知道点哪。
+            if model.selectedID.isEmpty {
+                emptyState
+            }
+
             // 底部中央列：提示（临时）/ 读数卡（可开关）/ 控制条，同一中轴。
             // 隐藏时真卸载而非 opacity 0：全屏 4K 下玻璃层留在层级里，
             // stats 每 0.5 秒发布都会触发 SwiftUI+玻璃重合成，与呈现抢 GPU
@@ -143,6 +149,51 @@ struct RootView: View {
         model.sources.first { $0.id == model.selectedID }
     }
 
+    // MARK: - 空状态引导（未选源）
+
+    private var emptyState: some View {
+        ZStack {
+            Color.black.opacity(0.55).ignoresSafeArea()
+            VStack(spacing: FL.Space.md) {
+                Image(systemName: "play.rectangle.on.rectangle")
+                    .font(.system(size: 40, weight: .light))
+                    .foregroundStyle(FL.textSecondary)
+                Text("选择源开始")
+                    .font(FL.Font.title)
+                    .foregroundStyle(FL.textPrimary)
+                Text(emptyStateDetail)
+                    .font(FL.Font.body)
+                    .foregroundStyle(FL.textSecondary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button {
+                    wakeChrome()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                        showSourceSwitcher = true
+                    }
+                } label: {
+                    Label("选择源", systemImage: "chevron.up.chevron.down")
+                        .font(FL.Font.bodyMedium)
+                        .padding(.horizontal, FL.Space.lg)
+                        .frame(height: 36)
+                }
+                .buttonStyle(.glass)
+                .accessibilityLabel("选择源")
+                .padding(.top, FL.Space.sm)
+            }
+            .padding(FL.Space.xl)
+            .frame(maxWidth: 420)
+            .flGlassCard()
+        }
+    }
+
+    private var emptyStateDetail: String {
+        if !model.lastSourceTitle.isEmpty {
+            return "上次的源「\(model.lastSourceTitle)」现在找不到，打开它或接回采集卡会自动恢复，也可以手动选其他源（采集卡 / 屏幕 / 窗口）。"
+        }
+        return "选采集卡、屏幕或单个软件窗口（比如 Infuse），FlowLight 会对它插帧和超分显示。下次启动会自动恢复上次的源。"
+    }
+
     // MARK: - 一条控制条（三组，一个 GlassEffectContainer，一片玻璃）
 
     private var controlBar: some View {
@@ -192,7 +243,7 @@ struct RootView: View {
                 }
                 iconButton(symbol: "slider.horizontal.3",
                            label: "控制",
-                           help: "控制（⌘.）：画质 / HDR / 录制设置 / 音频 / 诊断",
+                           help: "控制（⌘.）：常用快捷；详细参数在设置中心（⌘,）",
                            active: showControl) {
                     showControl.toggle()
                 }
@@ -218,7 +269,7 @@ struct RootView: View {
             showSourceSwitcher.toggle()
         } label: {
             HStack(spacing: FL.Space.sm) {
-                Image(systemName: selectedSource?.kind.symbol ?? "square.grid.3x3")
+                Image(systemName: selectedSource?.kind.symbol ?? "play.rectangle.on.rectangle")
                     .font(.system(size: 14, weight: .medium))
                 Text(selectedSource?.title ?? "选择源")
                     .font(FL.Font.bodyMedium)
@@ -234,7 +285,7 @@ struct RootView: View {
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .help("切换源（采集卡 / 屏幕 / 窗口 / 测试图案）")
+        .help("切换源（采集卡 / 屏幕 / 窗口）")
         .accessibilityLabel("源：\(selectedSource?.title ?? "未选择")")
         .popover(isPresented: $showSourceSwitcher, arrowEdge: .bottom) {
             SourceSwitcher(model: model) { showSourceSwitcher = false }
@@ -446,7 +497,7 @@ private struct SourceSwitcher: View {
                         .foregroundStyle(FL.warn)
                     VStack(alignment: .leading, spacing: 2) {
                         Text("未检测到采集卡").font(FL.Font.bodyMedium).foregroundStyle(FL.textPrimary)
-                        Text("接上 HDMI 采集卡后会自动出现。现在可用窗口、屏幕或测试图案验证全链路。")
+                        Text("接上 HDMI 采集卡后会自动出现。现在可先选窗口或屏幕源。")
                             .font(FL.Font.caption).foregroundStyle(FL.textSecondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
@@ -459,7 +510,7 @@ private struct SourceSwitcher: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: FL.Space.lg) {
-                    ForEach([SourceKind.capture, .screen, .window, .test], id: \.groupTitle) { kind in
+                    ForEach([SourceKind.capture, .screen, .window], id: \.groupTitle) { kind in
                         let items = model.sources(of: kind)
                         if !items.isEmpty {
                             VStack(alignment: .leading, spacing: FL.Space.xs) {
@@ -529,166 +580,80 @@ private struct SourceRow: View {
     }
 }
 
-// MARK: - 控制 popover（高级参数，唯一归位）
+// MARK: - 控制 popover（只留常用快捷；详细参数全在设置中心 ⌘,，不重复）
 
 private struct ControlPanel: View {
     @ObservedObject var model: AppModel
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: FL.Space.lg) {
-                HStack {
-                    Text("控制").font(FL.Font.title).foregroundStyle(FL.textPrimary)
-                    Spacer()
-                    Text("v\(model.appVersion)")
-                        .font(FL.Font.caption).foregroundStyle(FL.textTertiary)
-                }
-
-                section("画质") {
-                    FLToggleRow(label: "MetalFX 超分",
-                                detail: "预览像素大于源时真放大，等比呈现不拉伸",
-                                isOn: $model.metalFX)
-                    HStack {
-                        Text("呈现链路").font(FL.Font.body).foregroundStyle(FL.textPrimary)
-                        Spacer()
-                        Text(model.hdrChain)
-                            .font(FL.Font.captionMedium.monospacedDigit())
-                            .foregroundStyle(FL.textSecondary)
-                            .multilineTextAlignment(.trailing)
-                    }
-                    .frame(minHeight: 28)
-                }
-
-                Divider().overlay(FL.hairline)
-
-                section("HDR 观感") {
-                    FLToggleRow(label: "HDR→SDR 色调映射", isOn: $model.toneMapHDR)
-                    FLSliderRow(label: "参考白", value: $model.hdrWhiteNits,
-                                range: 80...400, step: 1,
-                                valueText: "\(Int(model.hdrWhiteNits)) nit")
-                    FLSliderRow(label: "高光峰值", value: $model.hdrPeakNits,
-                                range: 400...4000, step: 50,
-                                valueText: "\(Int(model.hdrPeakNits)) nit")
-                    FLSliderRow(label: "曝光", value: $model.hdrExposure,
-                                range: 0.5...2.0, step: 0.05,
-                                valueText: String(format: "%.2f×", model.hdrExposure))
-                    HStack(spacing: FL.Space.sm) {
-                        presetButton("柔和", "160/600") { setHDR(160, 600, 1.0) }
-                        presetButton("标准", "203/1000") { setHDR(203, 1000, 1.0) }
-                        presetButton("明亮", "300/2000") { setHDR(300, 2000, 1.1) }
-                    }
-                }
-
-                Divider().overlay(FL.hairline)
-
-                section("录制") {
-                    pickerRow(label: "编码", selection: $model.codec,
-                              options: [("hevc", "HEVC"), ("proRes422HQ", "ProRes 422 HQ"), ("proRes422", "ProRes 422")])
-                    pickerRow(label: "录制源", selection: $model.recordSource,
-                              options: [("capture", "采集源"), ("display", "显示输出（插帧后）")])
-                    Button {
-                        model.onScreenshot?()
-                    } label: {
-                        Label("截图（当前帧）", systemImage: "camera")
-                            .font(FL.Font.bodyMedium)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 32)
-                    }
-                    .buttonStyle(.glass)
-                    .accessibilityLabel("截图")
-                }
-
-                Divider().overlay(FL.hairline)
-
-                section("音频") {
-                    HStack {
-                        Text("偏移").font(FL.Font.body).foregroundStyle(FL.textPrimary)
-                        Spacer()
-                        Stepper("\(model.audioOffset) ms",
-                                value: $model.audioOffset, in: -200...200, step: 20)
-                            .font(FL.Font.captionMedium.monospacedDigit())
-                            .fixedSize()
-                    }
-                    .frame(minHeight: 28)
-                }
-
-                Divider().overlay(FL.hairline)
-
-                section("诊断") {
-                    Button {
-                        model.onSelfCheck?()
-                    } label: {
-                        Label("运行能力自检", systemImage: "stethoscope")
-                            .font(FL.Font.bodyMedium)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 32)
-                    }
-                    .buttonStyle(.glass)
-                    .accessibilityLabel("运行能力自检")
-                    Text("首次约 40 秒，之后走缓存。")
-                        .font(FL.Font.caption).foregroundStyle(FL.textTertiary)
-                    Button {
-                        model.onOpenSettings?()
-                    } label: {
-                        Label("设置…（⌘,）", systemImage: "gearshape")
-                            .font(FL.Font.bodyMedium)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 32)
-                    }
-                    .buttonStyle(.glass)
-                    .accessibilityLabel("打开设置")
-                }
+        VStack(alignment: .leading, spacing: FL.Space.lg) {
+            HStack {
+                Text("控制").font(FL.Font.title).foregroundStyle(FL.textPrimary)
+                Spacer()
+                Text("v\(model.appVersion)")
+                    .font(FL.Font.caption).foregroundStyle(FL.textTertiary)
             }
-            .padding(FL.Space.xl)
+
+            // 当前源与链路（只读信息，不是设置项）
+            VStack(alignment: .leading, spacing: 2) {
+                Text(model.stats.sourceLabel)
+                    .font(FL.Font.bodyMedium).foregroundStyle(FL.textPrimary)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text("\(model.stats.modeLabel) · \(model.hdrChain)")
+                    .font(FL.Font.caption).foregroundStyle(FL.textTertiary)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Divider().overlay(FL.hairline)
+
+            // 常用快捷开关（看片时顺手切；强度/滑杆等详细参数在设置中心）
+            VStack(alignment: .leading, spacing: FL.Space.md) {
+                FLToggleRow(label: "MetalFX 超分",
+                            detail: "预览像素大于源时真放大",
+                            isOn: $model.metalFX)
+                FLToggleRow(label: "HDR→SDR 色调映射",
+                            isOn: $model.toneMapHDR)
+                FLToggleRow(label: "显示读数卡",
+                            isOn: $model.showHUD)
+            }
+
+            Divider().overlay(FL.hairline)
+
+            HStack(spacing: FL.Space.sm) {
+                quickButton("截图", symbol: "camera") { model.onScreenshot?() }
+                quickButton("保存回溯", symbol: "clock.arrow.circlepath") { model.onSaveReplay?() }
+            }
+
+            Button {
+                model.onOpenSettings?()
+            } label: {
+                Label("设置…（⌘,）", systemImage: "gearshape")
+                    .font(FL.Font.bodyMedium)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 32)
+            }
+            .buttonStyle(.glass)
+            .accessibilityLabel("打开设置中心")
+
+            Text("详细参数在设置中心：插帧 / 超分 / 滤镜 / HDR 观感 / 录制 / 音频混音 / 配置文件 / 全局热键 / 能力自检。")
+                .font(FL.Font.caption).foregroundStyle(FL.textTertiary)
+                .fixedSize(horizontal: false, vertical: true)
         }
+        .padding(FL.Space.xl)
         .frame(width: FL.Metric.panelWidth)
-        .frame(maxHeight: 560)
         .preferredColorScheme(.dark)
     }
 
-    private func section<Content: View>(_ title: String,
-                                        @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: FL.Space.md) {
-            FLSectionHeader(title: title)
-            content()
-        }
-    }
-
-    private func presetButton(_ name: String, _ detail: String, action: @escaping () -> Void) -> some View {
+    private func quickButton(_ title: String, symbol: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            VStack(spacing: 1) {
-                Text(name).font(FL.Font.bodyMedium).foregroundStyle(FL.textPrimary)
-                Text(detail).font(FL.Font.caption.monospacedDigit()).foregroundStyle(FL.textTertiary)
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, FL.Space.sm)
-            .contentShape(RoundedRectangle(cornerRadius: FL.Radius.inner, style: .continuous))
+            Label(title, systemImage: symbol)
+                .font(FL.Font.bodyMedium)
+                .frame(maxWidth: .infinity)
+                .frame(height: 32)
         }
-        .buttonStyle(.plain)
-        .flInnerSurface()
-        .accessibilityLabel("HDR 预设 \(name)")
-    }
-
-    private func pickerRow(label: String, selection: Binding<String>,
-                           options: [(String, String)]) -> some View {
-        HStack {
-            Text(label).font(FL.Font.body).foregroundStyle(FL.textPrimary)
-            Spacer()
-            Picker(label, selection: selection) {
-                ForEach(options, id: \.0) { value, title in
-                    Text(title).tag(value)
-                }
-            }
-            .labelsHidden()
-            .pickerStyle(.menu)
-            .fixedSize()
-        }
-        .frame(minHeight: 28)
-    }
-
-    private func setHDR(_ white: Double, _ peak: Double, _ exposure: Double) {
-        model.hdrWhiteNits = white
-        model.hdrPeakNits = peak
-        model.hdrExposure = exposure
+        .buttonStyle(.glass)
+        .accessibilityLabel(title)
     }
 }

@@ -126,7 +126,7 @@ extension SettingsTests {
     func testProfileKeyByApp() {
         XCTAssertEqual(SourceProfile.key(sourceID: "window:42", appName: "Infuse"), "window-app:infuse")
         XCTAssertEqual(SourceProfile.key(sourceID: "uvc:abc", appName: nil), "uvc:abc")
-        XCTAssertEqual(SourceProfile.key(sourceID: "test:1080", appName: nil), "test:1080")
+        XCTAssertEqual(SourceProfile.key(sourceID: "screen:1", appName: nil), "screen:1")
     }
 }
 
@@ -153,5 +153,23 @@ extension SettingsTests {
             from: Data(#"{"outputMode":"weird","targetFPS":72}"#.utf8))
         XCTAssertEqual(bad.outputMode, .multiplier)
         XCTAssertEqual(bad.targetFPS, 72)
+    }
+}
+
+extension SettingsTests {
+    func testLastSourceRoundTripAndOldDefaults() throws {
+        var s = AppSettings.default
+        s.lastSource = LastSourceSettings(id: "window:123", title: "Infuse · 电影", appName: "Infuse")
+        let back = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(s))
+        XCTAssertEqual(back, s)
+        XCTAssertTrue(back.lastSource.isUsable)
+        // 旧 JSON 无 lastSource：默认空（空状态引导），不丢其他设置
+        let old = try JSONDecoder().decode(AppSettings.self,
+            from: Data(#"{"showHUD":false}"#.utf8))
+        XCTAssertFalse(old.showHUD)
+        XCTAssertFalse(old.lastSource.isUsable)
+        // 旧版测试图案 id 不可用：不恢复、走空状态/采集卡自动选
+        let legacy = LastSourceSettings(id: "test:1080", title: "测试图案", appName: "")
+        XCTAssertFalse(legacy.isUsable)
     }
 }

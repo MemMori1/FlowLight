@@ -2,7 +2,7 @@ import CoreMedia
 import Foundation
 
 public enum CaptureKind: String, Codable, Sendable {
-    case uvc, screen, window, testPattern
+    case uvc, screen, window
 }
 
 public enum CaptureEvent: Sendable {

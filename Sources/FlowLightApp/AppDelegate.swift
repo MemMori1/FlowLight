@@ -18,7 +18,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var preview: MetalPreviewView!
     private var coordinator: PipelineCoordinator!
     private let model = AppModel()
-    private var selectedSourceID = "test:1080"
+    private var selectedSourceID = ""
+    /// 启动恢复上次源：找到并选上、或用户手动选源后关掉；找不到保持空状态引导，
+    /// 之后源出现（窗口打开/采集卡接上）仍会自动恢复，直到用户手动选为止。
+    private var restorePending = true
+    private var didRequestCameraPermission = false
 
     private var titleTimer: Timer?
     private var ticks = 0
@@ -124,6 +128,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             model.globalHotkeysEnabled = settings.shortcuts.globalEnabled
             model.hotkeyBindings = self.settings.shortcuts.bindings
             model.appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? model.appVersion
+            model.lastSourceTitle = settings.lastSource.isUsable ? settings.lastSource.title : ""
         }
         refreshProfilesModel()
         // 冒烟覆盖：FL_HDR_WHITE / FL_HDR_PEAK / FL_HDR_EXPOSURE / FL_TONEMAP=1
@@ -238,12 +243,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         preview.frameProvider = { [weak coordinator] target in coordinator?.nextFrame(forTarget: target) }
         coordinator.start()
         buildSources()
+        attemptRestoreLastSource()
 
         // FR-18：异步拉取显示器列表 → 重建源菜单 + 侧栏
         ScreenCaptureSource.fetchDisplays { [weak self] ds in
             self?.displays = ds
             self?.rebuildSourceMenu()
             self?.buildSources()
+            self?.attemptRestoreLastSource()
         }
         // 窗口源：枚举软件窗口 → 源列表「窗口」组；源中断（窗口关闭等）时刷新列表
         coordinator.onSourceEvent = { [weak self] _ in self?.refreshWindows() }
@@ -286,13 +293,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.coordinator.stopRecording { url in
                     NSLog("FlowLight: auto-record done %@", url?.path ?? "nil")
                 }
-            }
-        }
-        if env["FL_SWITCH_TEST"] != nil {
-            let steps: [(Double, String)] = [(1.5, "test:720"), (3.0, "test:4k"), (4.5, "test:1080"),
-                                              (6.0, "test:hdr"), (7.5, "test:4k"), (9.0, "test:1080")]
-            for (t, id) in steps {
-                DispatchQueue.main.asyncAfter(deadline: .now() + t) { [weak self] in self?.model.selectedID = id }
             }
         }
         if env["FL_AUTODIAG"] != nil {
@@ -446,7 +446,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self else { return }
             coordinator.hideCursor = on
             saveSettings()
-            // showsCursor 是流配置，改了要重建流；采集卡/测试源不适用不重启。
+            // showsCursor 是流配置，改了要重建流；采集卡源不适用不重启。
             // 选源时套用配置文件触发的改动由紧接着的选源生效，不重复重启旧源。
             if !suppressCursorRestart,
                coordinator.currentSourceKind == .screen || coordinator.currentSourceKind == .window {
@@ -623,8 +623,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func selectSource(_ id: String) {
+    private func selectSource(_ id: String, isRestore: Bool = false) {
+        guard !id.isEmpty else { return }
+        if id == "window:permission" {
+            if !isRestore { restorePending = false }
+            _ = ensureScreenPermission()
+            refreshWindows()
+            clearSelection()
+            return
+        }
+        // 屏幕/窗口源先过权限：没授权不切、选中态回退到当前源，不进假选中
+        if id.hasPrefix("screen:") || id.hasPrefix("window:") {
+            guard ensureScreenPermission() else {
+                model.setWithoutCallbacks { model.selectedID = selectedSourceID }
+                return
+            }
+        }
+        if !isRestore { restorePending = false }
         selectedSourceID = id
+        model.setWithoutCallbacks { model.selectedID = id }
         refreshProfilesModel()
         if settings.profileAutoApply,
            let key = profileKeyBySourceID[id],
@@ -633,23 +650,125 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             applyProfile(prof)
             suppressCursorRestart = false
         }
-        if id == "test:1080" { coordinator.selectTestPattern(.p1080) }
-        else if id == "test:720" { coordinator.selectTestPattern(.p720) }
-        else if id == "test:4k" { coordinator.selectTestPattern(.p4k) }
-        else if id == "test:hdr" { coordinator.selectTestPattern(.p1080, hdr: true) }
-        else if id.hasPrefix("screen:") {
+        var ok = false
+        if id.hasPrefix("screen:") {
             let did = UInt32(id.dropFirst("screen:".count)) ?? 0
-            if let d = displays.first(where: { $0.displayID == did }) { selectDisplay(display: d) }
-        } else if id == "window:permission" {
-            _ = ensureScreenPermission()
-            refreshWindows()
+            if let d = displays.first(where: { $0.displayID == did }) {
+                coordinator.selectDisplay(d); ok = true
+            }
         } else if id.hasPrefix("window:") {
             let wid = UInt32(id.dropFirst("window:".count)) ?? 0
-            if let w = windows.first(where: { $0.windowID == wid }) { selectWindow(window: w) }
+            if let w = windows.first(where: { $0.windowID == wid }) {
+                coordinator.selectWindow(w); ok = true
+            }
         } else if id.hasPrefix("uvc:") {
             let uid = String(id.dropFirst("uvc:".count))
-            if let d = UVCCaptureSource.discover().first(where: { $0.uniqueID == uid }) { coordinator.selectDevice(d) }
+            if let d = UVCCaptureSource.discover().first(where: { $0.uniqueID == uid }) {
+                ok = coordinator.selectDevice(d)
+            }
         }
+        guard ok else {
+            // 源已消失/无可用格式：回空状态引导，不假装选中
+            clearSelection()
+            return
+        }
+        restorePending = false
+        persistLastSource(id)
+    }
+
+    private func clearSelection() {
+        selectedSourceID = ""
+        model.setWithoutCallbacks { model.selectedID = "" }
+        refreshProfilesModel()
+    }
+
+    /// 记住上次源（启动默认恢复）。冒烟选窗不落盘，免得污染用户上次源。
+    private func persistLastSource(_ id: String) {
+        guard ProcessInfo.processInfo.environment["FL_SELECT_WINDOW"] == nil else { return }
+        let item = model.sources.first { $0.id == id }
+        let title: String
+        let appName: String
+        if let item {
+            title = item.title
+            appName = item.kind == .window ? (item.title.components(separatedBy: " · ").first ?? "") : ""
+        } else if id.hasPrefix("window:"),
+                  let wid = UInt32(id.dropFirst("window:".count)),
+                  let w = windows.first(where: { $0.windowID == wid }) {
+            title = Self.windowDisplayName(w)
+            appName = w.owningApplication?.applicationName ?? ""
+        } else {
+            title = id; appName = ""
+        }
+        settings.lastSource = LastSourceSettings(id: id, title: title, appName: appName)
+        model.lastSourceTitle = title
+        saveSettings()
+    }
+
+    /// 启动/源列表刷新时恢复上次源：采集卡按 uniqueID、屏幕按 displayID、
+    /// 窗口先按 windowID、再按应用名+标题、最后同应用任一窗口（Infuse 换片标题会变）。
+    /// 找不到不报错：保持空状态引导，源之后出现再自动恢复（用户手动选过则不再抢）。
+    /// 无上次源（首次运行/旧版测试图案）只自动选采集卡，其余等用户选。
+    private func attemptRestoreLastSource() {
+        guard restorePending, selectedSourceID.isEmpty else { return }
+        guard ProcessInfo.processInfo.environment["FL_SELECT_WINDOW"] == nil else {
+            restorePending = false; return
+        }
+        let last = settings.lastSource
+        guard last.isUsable else {
+            if let dev = UVCCaptureSource.discover().first {
+                selectCaptureDeviceRestoring(dev)
+            }
+            return
+        }
+        if last.id.hasPrefix("uvc:") {
+            let uid = String(last.id.dropFirst("uvc:".count))
+            if let dev = UVCCaptureSource.discover().first(where: { $0.uniqueID == uid }) {
+                selectCaptureDeviceRestoring(dev)
+            }
+        } else if last.id.hasPrefix("screen:") {
+            let did = UInt32(last.id.dropFirst("screen:".count)) ?? 0
+            // 没屏幕录制权限时不弹引导窗打扰启动，空状态里用户点选再走授权
+            if displays.contains(where: { $0.displayID == did }),
+               ScreenCaptureSource.hasPermission() || WindowCaptureSource.hasPermission() || windowPermission {
+                selectSource(last.id, isRestore: true)
+            }
+        } else if last.id.hasPrefix("window:") {
+            guard windowPermission else { return }
+            let wid = UInt32(last.id.dropFirst("window:".count)) ?? 0
+            if let w = windows.first(where: { $0.windowID == wid }) {
+                selectSource("window:\(w.windowID)", isRestore: true)
+                return
+            }
+            guard !last.appName.isEmpty else { return }
+            let sameApp = windows.filter { $0.owningApplication?.applicationName == last.appName }
+            let target = sameApp.first { Self.windowDisplayName($0) == last.title } ?? sameApp.first
+            if let target {
+                selectSource("window:\(target.windowID)", isRestore: true)
+            }
+        }
+    }
+
+    private func selectCaptureDeviceRestoring(_ dev: AVCaptureDevice) {
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized:
+            selectSource("uvc:\(dev.uniqueID)", isRestore: true)
+        case .notDetermined where !didRequestCameraPermission:
+            didRequestCameraPermission = true
+            AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
+                DispatchQueue.main.async {
+                    guard granted else { return }
+                    self?.selectSource("uvc:\(dev.uniqueID)", isRestore: true)
+                }
+            }
+        default:
+            break   // 被拒：保持空状态，启动时已有摄像头权限引导弹窗
+        }
+    }
+
+    static func windowDisplayName(_ w: SCWindow) -> String {
+        let app = w.owningApplication?.applicationName ?? "未知应用"
+        let title = (w.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return title.isEmpty || title == app ? app : "\(app) · \(title)"
     }
 
     private func buildSources() {
@@ -669,9 +788,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                     subtitle: "点此打开系统设置授权，授权后自动显示", kind: .window))
         } else {
             for w in windows {
-                let app = w.owningApplication?.applicationName ?? "未知应用"
-                let title = (w.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                let name = title.isEmpty || title == app ? app : "\(app) · \(title)"
+                let name = Self.windowDisplayName(w)
                 let item = SourceItem(id: "window:\(w.windowID)", title: name,
                                       subtitle: "窗口 · \(Int(w.frame.width))×\(Int(w.frame.height))",
                                       kind: .window)
@@ -685,11 +802,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                         subtitle: "窗口已关闭 · 选其他源继续", kind: .window))
             }
         }
-        items.append(SourceItem(id: "test:1080", title: "测试图案 1080p30", subtitle: "NV12 · LLFI 2×", kind: .test))
-        items.append(SourceItem(id: "test:720", title: "测试图案 720p30", subtitle: "NV12 · MetalFX 放大", kind: .test))
-        items.append(SourceItem(id: "test:4k", title: "测试图案 4K30", subtitle: "NV12 · MetalFlow 2×", kind: .test))
-        items.append(SourceItem(id: "test:hdr", title: "测试图案 1080p30 HDR", subtitle: "P010 · 渐变+50–4000nit 高光块", kind: .test))
-        // 配置文件键：窗口按应用名、采集卡按设备、屏幕/测试按源 id
+        // 配置文件键：窗口按应用名、采集卡按设备、屏幕按源 id
         profileKeyBySourceID = [:]
         profileNameBySourceID = [:]
         for item in items {
@@ -743,16 +856,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return ScreenCaptureSource.hasPermission() || WindowCaptureSource.hasPermission()
     }
 
-    private func selectDisplay(display d: SCDisplay) {
-        guard ensureScreenPermission() else { return }
-        coordinator.selectDisplay(d)
-    }
-
-    private func selectWindow(window w: SCWindow) {
-        guard ensureScreenPermission() else { return }
-        coordinator.selectWindow(w)
-    }
-
     /// 刷新窗口源列表（启动 / 回到前台 / 源中断时；已授权每 20 秒，未授权每 2 秒等授权后自动出现）。
     private func refreshWindows() {
         guard !refreshingWindows else { return }
@@ -764,6 +867,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.windowPermission = permitted
             self.rebuildSourceMenu()
             self.buildSources()
+            self.attemptRestoreLastSource()
             self.smokeSelectWindowIfNeeded()
         }
     }
@@ -1066,62 +1170,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             item.representedObject = d
             sourceMenu.addItem(item)
         }
-        if !displays.isEmpty { sourceMenu.addItem(.separator()) }
+        if !displays.isEmpty, !windowPermission || !windows.isEmpty { sourceMenu.addItem(.separator()) }
         if !windowPermission {
             let item = NSMenuItem(title: "窗口源需要屏幕录制权限…", action: #selector(selectWindowPermission), keyEquivalent: "")
             item.target = self
             sourceMenu.addItem(item)
-            sourceMenu.addItem(.separator())
         } else if !windows.isEmpty {
             for w in windows.prefix(24) {
-                let app = w.owningApplication?.applicationName ?? "未知应用"
-                let title = (w.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                let name = title.isEmpty || title == app ? app : "\(app) · \(title)"
+                let name = Self.windowDisplayName(w)
                 let item = NSMenuItem(title: "窗口 · \(name)", action: #selector(selectWindowMenu(_:)), keyEquivalent: "")
                 item.target = self
                 item.representedObject = w
                 sourceMenu.addItem(item)
             }
-            sourceMenu.addItem(.separator())
         }
-        let t1 = NSMenuItem(title: "测试图案 1080p30", action: #selector(selectTest1080), keyEquivalent: "")
-        t1.target = self
-        sourceMenu.addItem(t1)
-        let t2 = NSMenuItem(title: "测试图案 4K30", action: #selector(selectTest4K), keyEquivalent: "")
-        t2.target = self
-        sourceMenu.addItem(t2)
-        let t3 = NSMenuItem(title: "测试图案 720p30（MetalFX 放大演示）", action: #selector(selectTest720), keyEquivalent: "")
-        t3.target = self
-        sourceMenu.addItem(t3)
-    }
-
-    private func syncSelection(_ id: String) {
-        selectedSourceID = id
-        model.setWithoutCallbacks { model.selectedID = id }
+        if sourceMenu.items.isEmpty {
+            let item = NSMenuItem(title: "未检测到源（接上采集卡，或打开要看的软件）", action: nil, keyEquivalent: "")
+            item.isEnabled = false
+            sourceMenu.addItem(item)
+        }
     }
 
     @objc private func selectDevice(_ sender: NSMenuItem) {
         guard let dev = sender.representedObject as? AVCaptureDevice else { return }
-        syncSelection("uvc:\(dev.uniqueID)")
-        coordinator.selectDevice(dev)
+        selectSource("uvc:\(dev.uniqueID)")
     }
-
-    @objc private func selectTest1080() { syncSelection("test:1080"); coordinator.selectTestPattern(.p1080) }
-    @objc private func selectTest4K() { syncSelection("test:4k"); coordinator.selectTestPattern(.p4k) }
-    @objc private func selectTest720() { syncSelection("test:720"); coordinator.selectTestPattern(.p720) }
 
     @objc private func selectDisplay(_ sender: NSMenuItem) {
         guard let d = sender.representedObject as? SCDisplay else { return }
-        guard ensureScreenPermission() else { return }
-        syncSelection("screen:\(d.displayID)")
-        coordinator.selectDisplay(d)
+        selectSource("screen:\(d.displayID)")
     }
 
     @objc private func selectWindowMenu(_ sender: NSMenuItem) {
         guard let w = sender.representedObject as? SCWindow else { return }
-        guard ensureScreenPermission() else { return }
-        syncSelection("window:\(w.windowID)")
-        coordinator.selectWindow(w)
+        selectSource("window:\(w.windowID)")
     }
 
     @objc private func selectWindowPermission() {
@@ -1299,11 +1381,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func devicesChanged(_ note: Notification) {
         rebuildSourceMenu()
         buildSources()
-        if let id = coordinator.currentDeviceID {
-            let stillThere = UVCCaptureSource.discover().contains { $0.uniqueID == id }
-            if !stillThere {
-                coordinator.selectTestPattern(.p1080, reason: "采集设备已断开")
-            }
+        if let id = coordinator.currentDeviceID,
+           !UVCCaptureSource.discover().contains(where: { $0.uniqueID == id }) {
+            // 当前采集卡被拔：回空状态引导；上次源还记着，插回自动恢复
+            coordinator.clearSource(reason: "采集设备已断开")
+            clearSelection()
+            restorePending = true
+        } else {
+            attemptRestoreLastSource()
         }
     }
 

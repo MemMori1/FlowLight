@@ -6,14 +6,12 @@ enum SourceKind {
     case capture   // HDMI 采集卡（UVC）
     case screen    // ScreenCaptureKit 屏幕源
     case window    // ScreenCaptureKit 窗口源（单个软件窗口）
-    case test      // 测试图案
 
     var groupTitle: String {
         switch self {
         case .capture: return "采集卡"
         case .screen: return "屏幕"
         case .window: return "窗口"
-        case .test: return "测试图案"
         }
     }
 
@@ -22,7 +20,6 @@ enum SourceKind {
         case .capture: return "cable.connector"
         case .screen: return "display"
         case .window: return "macwindow"
-        case .test: return "square.grid.3x3"
         }
     }
 }
@@ -31,7 +28,7 @@ struct SourceItem: Identifiable {
     let id: String
     let title: String
     let subtitle: String
-    var kind: SourceKind = .test
+    var kind: SourceKind = .capture
 }
 
 /// 结构化管线读数（UI 大字读数卡用；hudText 仍保留给日志/状态行）
@@ -57,6 +54,8 @@ struct PipelineStats {
 @MainActor
 final class AppModel: ObservableObject {
     @Published var sources: [SourceItem] = []
+    /// 上次源名（空状态引导显示；无上次源为空串）
+    @Published var lastSourceTitle: String = ""
     @Published var selectedID: String = "" {
         didSet { if !suppress { onSelect?(selectedID) } }
     }

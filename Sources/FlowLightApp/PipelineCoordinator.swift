@@ -4,16 +4,9 @@ import FlowLightKit
 import Foundation
 import ScreenCaptureKit
 
-/// P1–P3：采集 → 调度器 → 插帧后端（LLFI / MetalFlow）→ 呈现；支持切换源 / 热插拔。
-enum TestPatternKind {
-    case p1080, p720, p4k
-    var formatIndex: Int {
-        switch self { case .p1080: return 0; case .p4k: return 2; case .p720: return 3 }
-    }
-}
-
+/// P1–P3：采集 → 调度器 → 插帧后端（LLFI / MetalFlow / RIFE）→ 呈现；支持切换源 / 热插拔。
 final class PipelineCoordinator {
-    private(set) var sourceLabel: String = "未启动"
+    private(set) var sourceLabel: String = "未选择源"
     private(set) var modeLabel: String = "—"
     private(set) var planLabel: String = "—"
     private(set) var displayHz: Double = 60
@@ -141,28 +134,26 @@ final class PipelineCoordinator {
 
     // MARK: - 启动 / 选择源
 
+    /// 启动不自动选源：App 层恢复上次源，找不到保持空状态引导（不再回退测试图案）。
     func start() {
-        // 测试用：FL_TEST_FORMAT=4k / 720p 直接进测试图案
-        if let f = ProcessInfo.processInfo.environment["FL_TEST_FORMAT"]?.lowercased() {
-            if f == "1080" || f == "1080p" { selectTestPattern(.p1080, reason: "FL_TEST_FORMAT"); return }
-            if f == "4k" { selectTestPattern(.p4k, reason: "FL_TEST_FORMAT"); return }
-            if f == "720p" { selectTestPattern(.p720, reason: "FL_TEST_FORMAT"); return }
-            if f == "hdr" { selectTestPattern(.p1080, reason: "FL_TEST_FORMAT", hdr: true); return }
-        }
-        let devices = UVCCaptureSource.discover()
-        if let dev = devices.first {
-            let status = AVCaptureDevice.authorizationStatus(for: .video)
-            if status == .notDetermined {
-                AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
-                    DispatchQueue.main.async {
-                        if granted { self?.selectDevice(dev) } else { self?.selectTestPattern(.p1080, reason: "无摄像头权限") }
-                    }
-                }
-                return
-            }
-            if status == .authorized { selectDevice(dev); return }
-        }
-        selectTestPattern(.p1080, reason: devices.isEmpty ? "未检测到采集设备" : "无摄像头权限")
+        clearSource(reason: "未选择源")
+    }
+
+    /// 清空当前源进空状态：停管线、清标签，UI 显示引导选源。
+    func clearSource(reason: String) {
+        stopCurrent()
+        restartAction = nil
+        currentDeviceID = nil
+        currentSourceKind = nil
+        currentFormat = nil
+        degradeLevel = 0
+        detectedSourceFPS = nil
+        replayBuffer.clear()
+        resetCropForNewSource()
+        sourceLabel = reason
+        modeLabel = "—"
+        planLabel = "—"
+        noticeLabel = nil
     }
 
     func selectDisplay(_ display: SCDisplay) {
@@ -196,15 +187,16 @@ final class PipelineCoordinator {
         setupPipeline(source: s, format: fmt)
     }
 
-    func selectDevice(_ dev: AVCaptureDevice) {
+    @discardableResult
+    func selectDevice(_ dev: AVCaptureDevice) -> Bool {
         stopCurrent()
         if watchdogRestart { watchdogRestart = false } else { degradeLevel = 0; detectedSourceFPS = nil; replayBuffer.clear(); resetCropForNewSource() }
         restartAction = { [weak self] in self?.selectDevice(dev) }
         let s = UVCCaptureSource(device: dev)
         let pref = formatPreference?(dev.uniqueID)
         guard let fmt = s.availableFormats.first(where: { $0.label == pref }) ?? s.pickDefaultFormat(preferHDR: preferHDR) else {
-            selectTestPattern(.p1080, reason: "设备没有可用格式")
-            return
+            clearSource(reason: "采集设备没有可用格式")
+            return false
         }
         onFormatChosen?(dev.uniqueID, fmt.label)
         currentDeviceID = dev.uniqueID
@@ -212,19 +204,7 @@ final class PipelineCoordinator {
         currentSourceKind = .uvc
         sourceLabel = "\(s.displayName) · \(fmt.label)"
         setupPipeline(source: s, format: fmt)
-    }
-
-    func selectTestPattern(_ kind: TestPatternKind, reason: String = "手动选择", hdr: Bool = false) {
-        stopCurrent()
-        if watchdogRestart { watchdogRestart = false } else { degradeLevel = 0; detectedSourceFPS = nil; replayBuffer.clear(); resetCropForNewSource() }
-        restartAction = { [weak self] in self?.selectTestPattern(kind, reason: reason, hdr: hdr) }
-        let s = TestPatternSource()
-        let fmt = hdr ? s.availableFormats[4] : s.availableFormats[kind.formatIndex]
-        currentDeviceID = nil
-        source = s
-        currentSourceKind = .testPattern
-        sourceLabel = "测试图案（\(reason)）· \(fmt.label)"
-        setupPipeline(source: s, format: fmt)
+        return true
     }
 
     private func stopCurrent() {
@@ -247,7 +227,7 @@ final class PipelineCoordinator {
     private func startAudio(videoDelay: Double) {
         guard audioEnabled else { return }
         currentVideoDelay = videoDelay
-        // 源音频只属于采集卡源：窗口/屏幕/测试源没有系统音频可采，
+        // 源音频只属于采集卡源：窗口/屏幕源没有系统音频可采，
         // 旧版拿内置麦当源音频延迟播放（自己听自己回声）；现在麦克风归混音路。
         let sourceDev = currentSourceKind == .uvc ? AudioCaptureService.discoverAudioDevice() : nil
         sourceAudioDeviceID = sourceDev?.uniqueID

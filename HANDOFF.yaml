@@ -5,13 +5,13 @@
 #   - 已验证什么 → verified（带命令 + 数字 + 日期）
 #   - 进行中 / 下一步 → next
 #   - 已知问题 / 踩过的坑 → known_issues / pitfalls（后来者别再踩）
-# 更新时间：2027-01-02 21:40 (+08:00)（设置侧边栏 v0.16.2）
+# 更新时间：2027-01-02 21:50 (+08:00)（移除测试图案+控制去重复 v0.16.3）
 # ============================================================================
 
 meta:
   project: FlowLight（流光）— Mac 实时采集 · 插帧 · 超分 · 录制
-  updated_at: "2027-01-02T21:40:00+08:00"
-  updated_by: 缪 / Muse（01-02 全天迭代至 v0.16.2 设置侧边栏）
+  updated_at: "2027-01-02T21:50:00+08:00"
+  updated_by: 缪 / Muse（01-02 全天迭代至 v0.16.3 移除测试图案+控制去重复）
   workspace: /Volumes/其它/streaming
   code_root: /Volumes/其它/streaming/FlowLight
   docs:
@@ -31,7 +31,7 @@ meta:
 howto:
   env: "export CLANG_MODULE_CACHE_PATH=/tmp/mc SWIFT_MODULECACHE_PATH=/tmp/sc"
   build: "cd FlowLight && swift build --disable-sandbox --scratch-path /tmp/fl-build"
-  test: "swift test --disable-sandbox --scratch-path /tmp/fl-build   # 166 tests（v0.16.2）"
+  test: "swift test --disable-sandbox --scratch-path /tmp/fl-build   # 167 tests（v0.16.3）"
   run_app: "/tmp/fl-build/debug/FlowLight   # 或 swift run FlowLight"
   bench: "/tmp/fl-build/debug/flowlight-bench <cmd>"
   bench_cmds:
@@ -47,11 +47,10 @@ howto:
     - "modes       显示模式 / 刷新率匹配建议"
     - "reuse       验证 VTFrameProcessor 复用（历史用途）"
   app_env:
-    - "FL_TEST_FORMAT=4k|720p|hdr  启动即用对应测试图案"
     - "FL_AUTORECORD=1  1.5s 后开始录制、6s 后停（验证录制）"
     - "FL_AUTOSHOT=1    2.5s 截图"
     - "FL_AUTODIAG=1    2s 导出诊断 zip"
-    - "FL_SWITCH_TEST=1 快速切源 6 次（回归 VT 崩溃）"
+    - "FL_SELECT_WINDOW=first|<关键词> 启动自动选窗口源冒烟（不落盘上次源）"
     - "FL_RECORD_DIR / FL_SHOT_DIR / FL_DIAG_DIR  改输出目录（沙箱里用 /tmp）"
     - "FL_WINDOW=2560x1440  窗口尺寸（测 MetalFX 超分 / 大尺寸呈现）"
     - "FL_SUPPORT_DIR=/tmp/x  能力缓存/设置目录（沙箱里 ~/Library/Application Support 写不进去）"
@@ -423,8 +422,16 @@ changelog:
       - "窗口 620x460 改 780x540 可缩放 minSize 720x500（AppDelegate openSettings 加 .resizable）；全部设置绑定未动"
       - "验证：swift build过、166 tests全过；稳定签名v0.16.2 build41装/Applications单实例pid7284 preflight=true无弹窗。未验证：远程截不了图，侧边栏观感/音频页定位待用户⌘,看；重启后源回测试图案需重选Infuse"
 
+  - date: "2027-01-02"
+    summary: "移除测试图案+控制去重复 v0.16.3：默认恢复上次源/空状态引导，控制popover只留常用快捷"
+    items:
+      - "用户定：测试图案移除；控制与设置重复多，控制popover只留常用快捷、详细全进设置中心。删TestPatternSource/CaptureKind.testPattern/SourceKind.test/FL_TEST_FORMAT/FL_SWITCH_TEST，源列表与菜单只剩采集卡/屏幕/窗口"
+      - "上次源持久化：AppSettings.lastSource(id/title/appName，旧JSON默认空、旧test: id不可用)；选源落盘，启动恢复(采集卡uniqueID/屏幕displayID/窗口windowID→应用名+标题→同应用任一窗，Infuse换片标题变也能找回)；找不到保持空状态居中引导(常显不随chrome隐藏，上次源名+选择源按钮)，源之后出现自动恢复、用户手动选后不再抢；无上次源只自动选采集卡；采集卡拔掉回空状态、插回自动恢复；设备无格式/源消失不假选中"
+      - "控制popover精简：删HDR滑杆预设/编码录制源picker/音频偏移/能力自检(设置中心全有)，只留当前源链路只读行+MetalFX/色调映射/读数卡快捷开关+截图/保存回溯+设置入口，不再滚动"
+      - "验证：swift build过(仅既有main-actor警告)、167 tests全过(新增lastSource往返/旧JSON/旧test id)；稳定签名v0.16.3 build42装/Applications单实例pid8739 preflight=true无弹窗，启动空状态(旧设置无lastSource，首次需手动选一次源之后自动恢复)。未验证：空状态观感/选择源按钮弹popover、选Infuse后重启自动恢复、控制popover观感待用户本地看"
+
 next:
-  - { id: 1, prio: P1, item: "用户复验 v0.16.2：设置侧边栏观感+定帧80全屏卡顿/字幕/崩溃；出问题读diagnostics.log与DiagnosticReports最新ips" }
+  - { id: 1, prio: P1, item: "用户复验 v0.16.3：首次手动选Infuse后重启是否自动恢复、空状态引导、控制popover快捷；定帧80全屏卡顿/字幕/崩溃出问题读diagnostics.log与DiagnosticReports最新ips" }
   - { id: 2, prio: P1, item: "无纹理纯色物体的遮挡（光流固有短板）：确认接受，或加静态物体兜底" }
   - { id: 3, prio: P1, item: "soak 8h（现在 40 分钟已验证内存持平）" }
   - { id: 4, prio: P2, item: "P5 收尾：Developer ID 签名 + notarytool 公证（需证书）、DMG、兼容矩阵（M1–M4 / macOS 26.x）、Beta" }
@@ -435,5 +442,5 @@ files_hint:
   kit: "Sources/FlowLightKit/{Core,Scheduling,Capability,Capture,Interpolation,Upscaling,Audio,Recording,Settings,Diagnostics}"
   app: "Sources/FlowLightApp/{AppDelegate,AppModel,RootView,MetalPreviewView,PipelineCoordinator,HUDView,ShaderSource,main}"
   bench: "Sources/FlowLightBench/main.swift"
-  tests: "Tests/FlowLightTests（166，v0.16.2）"
+  tests: "Tests/FlowLightTests（167，v0.16.3）"
   docs_scripts: ".build/md2docx.py（md → docx 排版脚本，用 --scratch 方式跑 python）"
