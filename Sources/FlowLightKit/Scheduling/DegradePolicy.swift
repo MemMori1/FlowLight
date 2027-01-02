@@ -47,10 +47,23 @@ public struct WatchdogGate: Sendable {
     /// 每秒调用一次。返回 true 表示现在应降级一级。
     /// - 参数 secondsSinceStart：管线启动至今秒数（宽限期内不判、且清零计数）
     /// - 参数 secondsSinceLastDegrade：距上次降级秒数（冷却期内不判）
+    /// - 参数 interpP50Ms / pairBudgetMs：后端插帧耗时中位数与源帧对预算
+    ///   （1000/源帧率）。p50 明显在预算内时不降级：2027-01-02 全屏实测
+    ///   p50 稳定 24ms（预算 41.7ms），掉帧来自源帧交付间歇塌陷（入帧
+    ///   24→13，源窗口被全屏覆盖后系统/播放器节流）与呈现抖动，降倍率
+    ///   治不了源塌陷，只会把出帧从 72 直接砍到 48——用户报的「全屏后
+    ///   突然降低帧数」正是看门狗自己降的。真跟不上时 p50 必然逼近/超过
+    ///   预算，那时才降。p50 未知（0）时保持旧行为。
     public mutating func shouldDegrade(lateDelta: UInt64,
                                        secondsSinceStart: Double,
-                                       secondsSinceLastDegrade: Double) -> Bool {
+                                       secondsSinceLastDegrade: Double,
+                                       interpP50Ms: Double = 0,
+                                       pairBudgetMs: Double = 0) -> Bool {
         if secondsSinceStart < graceSeconds {
+            consecutiveOver = 0
+            return false
+        }
+        if interpP50Ms > 0, pairBudgetMs > 0, interpP50Ms < pairBudgetMs * 0.85 {
             consecutiveOver = 0
             return false
         }

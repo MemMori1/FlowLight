@@ -13,6 +13,11 @@ import Foundation
 /// - 源帧等比 fit 进模型画布（letterbox 黑边），输出裁回 fit 区再放大到源尺寸。
 ///   插帧帧细节上限约画布尺寸，放大回全幅靠 vImage 双线性；
 ///   源帧保持全幅原样，锐度交替是这个后端的固有代价，设置页已说明。
+/// - 字幕锁定（2027-01-02 用户报 RIFE 字幕闪烁）：小画布把字幕笔画糊掉、
+///   神经 warp 又被移动背景带偏，插帧帧字幕与全幅原帧交替 = 闪。借光流
+///   flTextLock 检测（字幕带内静止像素含明暗两极），在 fit 分辨率算锁定
+///   mask，再到全分辨率把输出与 prev/cur 原帧平均混合——锁的是全幅原帧，
+///   连锐/糊交替一起压掉，只锁 fit 图救不了后者。
 /// - 仅 SDR：NV12（BT.709 video range）/ BGRA8；P010 HDR 回退 MetalFlow。
 public final class RIFEBackend: InterpolationBackend {
     private static var frameCount = 0
@@ -163,8 +168,8 @@ public final class RIFEBackend: InterpolationBackend {
         queue.async { [self] in
             do {
                 let t0 = Date()
-                let prev = try canvasArray(from: req.previous.buffer, format: cfg.pixelFormat)
-                let cur = try canvasArray(from: req.current.buffer, format: cfg.pixelFormat)
+                let (prev, prevFit) = try canvasArray(from: req.previous.buffer, format: cfg.pixelFormat)
+                let (cur, curFit) = try canvasArray(from: req.current.buffer, format: cfg.pixelFormat)
                 let t1 = Date()
                 let mid = try predict(prev, cur)
                 let t2 = Date()
@@ -172,7 +177,9 @@ public final class RIFEBackend: InterpolationBackend {
                 let delta = CMTimeSubtract(req.current.pts, req.previous.pts)
                 var frames: [FramePacket] = []
                 for (i, phase) in phases.enumerated() {
-                    try writeOutput(arrays[i], into: req.outputs[i])
+                    try writeOutput(arrays[i], prevFit: prevFit, curFit: curFit,
+                                    prevBuffer: req.previous.buffer, curBuffer: req.current.buffer,
+                                    format: cfg.pixelFormat, into: req.outputs[i])
                     let t = CMTimeAdd(req.previous.pts,
                                       CMTimeMultiplyByFloat64(delta, multiplier: Double(phase)))
                     let hostTicks = req.previous.hostTime
@@ -230,7 +237,8 @@ public final class RIFEBackend: InterpolationBackend {
     // MARK: - 像素转换
 
     /// 源帧 → 画布平面 RGB float（letterbox 黑边，fit 区等比缩放）。
-    private func canvasArray(from buffer: CVPixelBuffer, format: PixelFormat) throws -> MLMultiArray {
+    /// 同时回 fit 尺寸 BGRA（字幕锁定 mask 用，免得再缩一遍）。
+    private func canvasArray(from buffer: CVPixelBuffer, format: PixelFormat) throws -> (MLMultiArray, [UInt8]) {
         // 先把源缩到 fit 尺寸的 BGRA8888（vImage），再去交织成平面 float。
         var fitBGRA = [UInt8](repeating: 0, count: fitW * fitH * 4)
         try scaleToFitBGRA(buffer, format: format, into: &fitBGRA)
@@ -253,11 +261,13 @@ public final class RIFEBackend: InterpolationBackend {
                 }
             }
         }
-        return arr
+        return (arr, fitBGRA)
     }
 
-    /// 模型输出 → 裁 fit 区 → 放大到源尺寸 BGRA 输出缓冲。
-    private func writeOutput(_ arr: MLMultiArray, into output: CVPixelBuffer) throws {
+    /// 模型输出 → 裁 fit 区 → 放大到源尺寸 BGRA 输出缓冲 → 字幕锁定混合原帧。
+    private func writeOutput(_ arr: MLMultiArray, prevFit: [UInt8], curFit: [UInt8],
+                             prevBuffer: CVPixelBuffer, curBuffer: CVPixelBuffer,
+                             format: PixelFormat, into output: CVPixelBuffer) throws {
         guard let cfg = config else { return }
         var fitBGRA = [UInt8](repeating: 0, count: fitW * fitH * 4)
         // 输出 strides 不保证连续（Core ML 可能带 padding），按 strides 寻址
@@ -299,6 +309,174 @@ public final class RIFEBackend: InterpolationBackend {
         }
         guard err == kvImageNoError else {
             throw FLError.backendFailed(.rife, Int32(err), "vImageScale 输出失败")
+        }
+        // 字幕锁定：mask 在 fit 分辨率算（prev/cur fit 图现成），混合在全分辨率做。
+        let mask = Self.subtitleLockMask(prev: prevFit, cur: curFit, width: fitW, height: fitH)
+        applySubtitleLock(mask: mask, prevBuffer: prevBuffer, curBuffer: curBuffer,
+                          format: format, outputBase: base,
+                          outputRowBytes: CVPixelBufferGetBytesPerRow(output),
+                          width: cfg.width, height: cfg.height)
+    }
+
+    // MARK: - 字幕锁定
+
+    private static func smoothstep(_ e0: Float, _ e1: Float, _ x: Float) -> Float {
+        let t = max(0, min(1, (x - e0) / (e1 - e0)))
+        return t * t * (3 - 2 * t)
+    }
+
+    /// fit 分辨率锁定 mask（0-255，行优先 fitW×fitH，只算字幕带，其余 0）。
+    /// 检测同光流 flTextLock：字幕带（下部 >60% / 顶部 <15%）9 点邻域里
+    /// 静止像素同时含极亮与极暗（白字+黑描边）且静止占比够 → 文字区整片锁；
+    /// 另加静止极值锁：笔画内部邻域全白/全黑、凑不齐两极，但同点没变且
+    /// 亮度极端（字幕笔画/描边），邻域大多静止时也锁。普通静止背景
+    /// （亮度中段）不锁，不冻画面。最后 3×3 膨胀一圈盖抗锯齿边缘与光晕，
+    /// 也让 mask 逐帧更稳、少在边缘开关跳变。
+    static func subtitleLockMask(prev: [UInt8], cur: [UInt8], width w: Int, height h: Int) -> [UInt8] {
+        var mask = [UInt8](repeating: 0, count: w * h)
+        guard prev.count >= w * h * 4, cur.count >= w * h * 4, w > 8, h > 8 else { return mask }
+        let offs: [(Int, Int)] = [(0, 0), (3, 0), (-3, 0), (0, 3), (0, -3),
+                                  (4, 4), (4, -4), (-4, 4), (-4, -4)]
+        prev.withUnsafeBufferPointer { p in
+            cur.withUnsafeBufferPointer { c in
+                mask.withUnsafeMutableBufferPointer { m in
+                    DispatchQueue.concurrentPerform(iterations: h) { y in
+                        let v = Float(y) / Float(h)
+                        guard v > 0.60 || v < 0.15 else { return }
+                        func luma(_ buf: UnsafeBufferPointer<UInt8>, _ x: Int, _ yy: Int) -> Float {
+                            let i = (yy * w + x) * 4
+                            return Float(Int(buf[i]) + 2 * Int(buf[i + 1]) + Int(buf[i + 2])) * 0.25
+                        }
+                        for x in 0..<w {
+                            var staticSum: Float = 0
+                            var mn: Float = 255, mx: Float = 0
+                            var cnt = 0
+                            var centerStatic: Float = 0
+                            var centerLuma: Float = 0
+                            for (k, o) in offs.enumerated() {
+                                let nx = max(0, min(w - 1, x + o.0))
+                                let ny = max(0, min(h - 1, y + o.1))
+                                let a = luma(p, nx, ny)
+                                let b = luma(c, nx, ny)
+                                // 容噪同光流：同点差 smoothstep 0.006-0.035（×255 ≈ 2-9）
+                                let st = 1 - smoothstep(2, 9, abs(a - b))
+                                staticSum += st
+                                if st > 0.5 { mn = min(mn, a); mx = max(mx, a); cnt += 1 }
+                                if k == 0 { centerStatic = st; centerLuma = (a + b) * 0.5 }
+                            }
+                            let frac = staticSum / 9
+                            var lock: Float = 0
+                            if cnt >= 3 {
+                                lock = smoothstep(166, 204, mx)
+                                     * (1 - smoothstep(46, 82, mn))
+                                     * smoothstep(0.12, 0.30, frac)
+                            }
+                            let extreme = max(smoothstep(155, 195, centerLuma),
+                                              1 - smoothstep(35, 70, centerLuma))
+                            lock = max(lock, centerStatic * smoothstep(0.55, 0.85, frac) * extreme)
+                            m[y * w + x] = UInt8(max(0, min(1, lock)) * 255)
+                        }
+                    }
+                }
+            }
+        }
+        // 3×3 膨胀：盖字形外一圈抗锯齿/光晕（fit 1px ≈ 全幅 2-3px）
+        let src = mask
+        src.withUnsafeBufferPointer { s in
+            mask.withUnsafeMutableBufferPointer { m in
+                DispatchQueue.concurrentPerform(iterations: h) { y in
+                    let v = Float(y) / Float(h)
+                    guard v > 0.60 || v < 0.15 else { return }
+                    for x in 0..<w {
+                        var best = s[y * w + x]
+                        if best == 255 { continue }
+                        for dy in -1...1 {
+                            let ny = max(0, min(h - 1, y + dy))
+                            for dx in -1...1 {
+                                let nx = max(0, min(w - 1, x + dx))
+                                best = max(best, s[ny * w + nx])
+                            }
+                        }
+                        m[y * w + x] = best
+                    }
+                }
+            }
+        }
+        return mask
+    }
+
+    /// 全分辨率把输出与 prev/cur 原帧平均按 mask 混合。只在 mask>0 处
+    /// 取原帧像素（NV12 现场转 RGB，系数同输入转换），其余像素只查 mask。
+    private func applySubtitleLock(mask: [UInt8], prevBuffer: CVPixelBuffer, curBuffer: CVPixelBuffer,
+                                   format: PixelFormat, outputBase: UnsafeMutableRawPointer,
+                                   outputRowBytes: Int, width W: Int, height H: Int) {
+        // 先扫一遍确认有锁定区，没有就整步跳过（无字幕场景零开销）
+        guard mask.contains(where: { $0 > 8 }) else { return }
+        CVPixelBufferLockBaseAddress(prevBuffer, .readOnly)
+        CVPixelBufferLockBaseAddress(curBuffer, .readOnly)
+        defer {
+            CVPixelBufferUnlockBaseAddress(prevBuffer, .readOnly)
+            CVPixelBufferUnlockBaseAddress(curBuffer, .readOnly)
+        }
+        let out = outputBase.bindMemory(to: UInt8.self, capacity: outputRowBytes * H)
+        // 原帧取像素闭包：回 (B,G,R)
+        let prevPx: (Int, Int) -> (Float, Float, Float)
+        let curPx: (Int, Int) -> (Float, Float, Float)
+        switch format {
+        case .bgra8:
+            guard let pb = CVPixelBufferGetBaseAddress(prevBuffer),
+                  let cb = CVPixelBufferGetBaseAddress(curBuffer) else { return }
+            let pr = CVPixelBufferGetBytesPerRow(prevBuffer)
+            let cr = CVPixelBufferGetBytesPerRow(curBuffer)
+            let pp = pb.bindMemory(to: UInt8.self, capacity: pr * H)
+            let cp = cb.bindMemory(to: UInt8.self, capacity: cr * H)
+            prevPx = { x, y in let i = y * pr + x * 4; return (Float(pp[i]), Float(pp[i + 1]), Float(pp[i + 2])) }
+            curPx = { x, y in let i = y * cr + x * 4; return (Float(cp[i]), Float(cp[i + 1]), Float(cp[i + 2])) }
+        case .nv12:
+            func makePx(_ buf: CVPixelBuffer) -> ((Int, Int) -> (Float, Float, Float))? {
+                guard let yb = CVPixelBufferGetBaseAddressOfPlane(buf, 0),
+                      let uvb = CVPixelBufferGetBaseAddressOfPlane(buf, 1) else { return nil }
+                let yr = CVPixelBufferGetBytesPerRowOfPlane(buf, 0)
+                let uvr = CVPixelBufferGetBytesPerRowOfPlane(buf, 1)
+                let yp = yb.bindMemory(to: UInt8.self, capacity: yr * H)
+                let uvp = uvb.bindMemory(to: UInt8.self, capacity: uvr * (H / 2 + 1))
+                return { x, y in
+                    let uvI = (y / 2) * uvr + (x / 2) * 2
+                    let cbv = Float(uvp[uvI]) - 128
+                    let crv = Float(uvp[uvI + 1]) - 128
+                    let yy = 1.164 * (Float(yp[y * yr + x]) - 16)
+                    return (max(0, min(255, yy + 2.115 * cbv)),
+                            max(0, min(255, yy - 0.213 * cbv - 0.533 * crv)),
+                            max(0, min(255, yy + 1.793 * crv)))
+                }
+            }
+            guard let p = makePx(prevBuffer), let c = makePx(curBuffer) else { return }
+            prevPx = p; curPx = c
+        default:
+            return
+        }
+        let fw = fitW, fh = fitH
+        mask.withUnsafeBufferPointer { m in
+            DispatchQueue.concurrentPerform(iterations: H) { y in
+                let v = Float(y) / Float(H)
+                guard v > 0.60 || v < 0.15 else { return }
+                let fy = min(fh - 1, y * fh / H)
+                let mRow = fy * fw
+                var d = y * outputRowBytes
+                for x in 0..<W {
+                    let mv = m[mRow + min(fw - 1, x * fw / W)]
+                    if mv > 8 {
+                        let wgt = Float(mv) / 255
+                        let a = prevPx(x, y), b = curPx(x, y)
+                        // 锁 prev/cur 平均而非单帧：t=0.5 等距，平均还压采集噪声；
+                        // 静止字幕两帧本就相同，不产生双影（同光流软最近帧在 t=0.5 的值）
+                        out[d]     = UInt8(Float(out[d])     * (1 - wgt) + (a.0 + b.0) * 0.5 * wgt)
+                        out[d + 1] = UInt8(Float(out[d + 1]) * (1 - wgt) + (a.1 + b.1) * 0.5 * wgt)
+                        out[d + 2] = UInt8(Float(out[d + 2]) * (1 - wgt) + (a.2 + b.2) * 0.5 * wgt)
+                    }
+                    d += 4
+                }
+            }
         }
     }
 

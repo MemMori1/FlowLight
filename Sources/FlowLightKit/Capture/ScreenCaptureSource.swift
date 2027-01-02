@@ -65,7 +65,7 @@ public final class ScreenCaptureSource: NSObject, CaptureSource, SCStreamOutput,
         cfg.width = w
         cfg.height = h
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: Int32(format.nominalFPS))
-        cfg.queueDepth = 4
+        cfg.queueDepth = 6   // 同窗口源：吸收全屏交付抖动，过期帧调度器丢弃不堆延迟
         cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         cfg.showsCursor = !hideCursor
         ScreenPermissionDiagnostics.log("screenCapture showsCursor=\(!hideCursor) \(displayName)")

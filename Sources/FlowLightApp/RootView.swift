@@ -28,22 +28,26 @@ struct RootView: View {
                 .background(Color.black)
                 .ignoresSafeArea()
 
-            // 底部中央列：提示（临时）/ 读数卡（可开关）/ 控制条，同一中轴
-            VStack(spacing: FL.Space.md) {
-                Spacer()
-                if let notice = model.stats.notice {
-                    NoticeBanner(text: notice)
+            // 底部中央列：提示（临时）/ 读数卡（可开关）/ 控制条，同一中轴。
+            // 隐藏时真卸载而非 opacity 0：全屏 4K 下玻璃层留在层级里，
+            // stats 每 0.5 秒发布都会触发 SwiftUI+玻璃重合成，与呈现抢 GPU
+            // （2027-01-02 全屏掉帧排查）。卸载后隐藏期零 UI 开销。
+            if chromeVisible {
+                VStack(spacing: FL.Space.md) {
+                    Spacer()
+                    if let notice = model.stats.notice {
+                        NoticeBanner(text: notice)
+                    }
+                    if model.showHUD {
+                        StatsCard(stats: model.stats)
+                            .transition(.opacity.combined(with: .move(edge: .bottom)))
+                    }
+                    controlBar
                 }
-                if model.showHUD {
-                    StatsCard(stats: model.stats)
-                        .transition(.opacity.combined(with: .move(edge: .bottom)))
-                }
-                controlBar
+                .padding(.horizontal, FL.Metric.edge)
+                .padding(.bottom, FL.Metric.edge)
+                .transition(.opacity)
             }
-            .padding(.horizontal, FL.Metric.edge)
-            .padding(.bottom, FL.Metric.edge)
-            .opacity(chromeVisible ? 1 : 0)
-            .allowsHitTesting(chromeVisible)
         }
         .frame(minWidth: 960, minHeight: 600)
         .background(Color.black)
@@ -51,7 +55,8 @@ struct RootView: View {
         .onContinuousHover { phase in
             if case .active = phase { wakeChrome() }
         }
-        .onAppear { scheduleHide() }
+        .onAppear { model.chromeVisible = chromeVisible; scheduleHide() }
+        .onChange(of: chromeVisible) { _, v in model.chromeVisible = v }
         .onChange(of: showControl) { _, _ in wakeChrome() }
         .onChange(of: showSourceSwitcher) { _, _ in wakeChrome() }
         .onChange(of: model.showHUD) { _, _ in wakeChrome() }

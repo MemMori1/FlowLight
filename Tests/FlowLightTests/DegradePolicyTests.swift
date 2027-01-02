@@ -18,6 +18,30 @@ final class DegradePolicyTests: XCTestCase {
 }
 
 extension DegradePolicyTests {
+    func testWatchdogNoDegradeWhenP50WithinBudget() {
+        // 全屏源塌陷场景：迟到很多但 p50 24ms << 预算 41.7ms，不降级
+        var g = WatchdogGate()
+        for i in 0..<5 {
+            XCTAssertFalse(g.shouldDegrade(lateDelta: 20, secondsSinceStart: 60 + Double(i),
+                                           secondsSinceLastDegrade: 60,
+                                           interpP50Ms: 24, pairBudgetMs: 41.7))
+        }
+        // p50 逼近预算（真跟不上）：连续 2 秒超阈值降级
+        var h = WatchdogGate()
+        XCTAssertFalse(h.shouldDegrade(lateDelta: 20, secondsSinceStart: 60,
+                                       secondsSinceLastDegrade: 60,
+                                       interpP50Ms: 40, pairBudgetMs: 41.7))
+        XCTAssertTrue(h.shouldDegrade(lateDelta: 20, secondsSinceStart: 61,
+                                      secondsSinceLastDegrade: 60,
+                                      interpP50Ms: 40, pairBudgetMs: 41.7))
+        // p50 未知：旧行为
+        var k = WatchdogGate()
+        XCTAssertFalse(k.shouldDegrade(lateDelta: 20, secondsSinceStart: 60,
+                                       secondsSinceLastDegrade: 60))
+        XCTAssertTrue(k.shouldDegrade(lateDelta: 20, secondsSinceStart: 61,
+                                      secondsSinceLastDegrade: 60))
+    }
+
     func testRecoveryGateCooldownAndHealthyStreak() {
         var g = RecoveryGate()
         // 冷却 20 秒内不恢复（哪怕健康）

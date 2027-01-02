@@ -769,10 +769,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func tick() {
         let text = coordinator.hudText(presented: preview.presentedCount(), metalFX: preview.metalFXCount(),
                                        gpuMs: preview.gpuMs(), presentP50: preview.presentLatencyP50())
-        model.hudText = text
-        model.stats = coordinator.statsSnapshot(presented: preview.presentedCount(), metalFX: preview.metalFXCount(),
-                                                gpuMs: preview.gpuMs(), presentP50: preview.presentLatencyP50())
-        model.statusLine = text.replacingOccurrences(of: "\n", with: "  ·  ")
+        // 全屏且控制条隐藏：停发 HUD/stats（没人看），免 SwiftUI 重合成抢 GPU；
+        // 控制条唤醒后下一 tick（0.5 秒内）自动补上最新读数。
+        if !(model.isFullscreen && !model.chromeVisible) {
+            model.hudText = text
+            model.stats = coordinator.statsSnapshot(presented: preview.presentedCount(), metalFX: preview.metalFXCount(),
+                                                    gpuMs: preview.gpuMs(), presentP50: preview.presentLatencyP50())
+            model.statusLine = text.replacingOccurrences(of: "\n", with: "  ·  ")
+        }
         model.isRecording = coordinator.isRecording
         model.replayStatus = coordinator.replayStatusText()
         if preview.bounds.height > 0 {

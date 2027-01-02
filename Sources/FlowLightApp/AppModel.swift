@@ -126,6 +126,9 @@ final class AppModel: ObservableObject {
     var onSelfCheck: (() -> Void)?
     var onToggleFullscreen: (() -> Void)?
     @Published var isFullscreen = false
+    /// 控制条是否可见（RootView 同步）：全屏隐藏期停发 HUD/stats，
+    /// 免 SwiftUI 每 0.5 秒重合成玻璃层与 4K 呈现抢 GPU。
+    var chromeVisible = true
 
     // 设置中心 / 配置文件 / 全局热键
     @Published var preferHDR: Bool = false {

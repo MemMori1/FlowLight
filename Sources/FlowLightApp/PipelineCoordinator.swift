@@ -765,7 +765,10 @@ final class PipelineCoordinator {
         guard degradeLevel < 3, !currentPlanPassthrough else { return }
         if watchdogGate.shouldDegrade(lateDelta: delta,
                                       secondsSinceStart: now - startTime,
-                                      secondsSinceLastDegrade: now - lastDegradeAt) {
+                                      secondsSinceLastDegrade: now - lastDegradeAt,
+                                      interpP50Ms: s.interpP50Ms,
+                                      pairBudgetMs: currentPlanSourceFPS > 0
+                                          ? 1000 / currentPlanSourceFPS : 0) {
             degradeLevel += 1
             lastDegradeAt = now
             watchdogRestart = true

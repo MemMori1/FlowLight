@@ -194,7 +194,10 @@ public final class WindowCaptureSource: NSObject, CaptureSource, SCStreamOutput,
         // 周期性过期被丢（约等于重复帧率 6–9/s，2027-01-02 实测）。
         // 60Hz 网格把交付抖动减半，重复帧由调度器识别丢弃。
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: 60)
-        cfg.queueDepth = 4
+        // queueDepth 6（原 4）：全屏时源窗口被覆盖、WindowServer 交付抖动变大，
+        // 深一点的队列吸收抖动少丢唯一帧；调度器对过期帧有 stale 丢弃，
+        // 不会因此堆延迟（2027-01-02 全屏掉帧排查）。
+        cfg.queueDepth = 6
         cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         cfg.showsCursor = !hideCursor
         ScreenPermissionDiagnostics.log("windowCapture showsCursor=\(!hideCursor) \(displayName)")
