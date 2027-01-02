@@ -155,39 +155,25 @@ struct RootView: View {
     // MARK: - 空状态引导（未选源）
 
     private var emptyState: some View {
-        ZStack {
-            Color.black.opacity(0.55).ignoresSafeArea()
-            VStack(spacing: FL.Space.md) {
-                Image(systemName: "play.rectangle.on.rectangle")
-                    .font(.system(size: 40, weight: .light))
-                    .foregroundStyle(FL.textSecondary)
-                Text("选择源开始")
-                    .font(FL.Font.title)
-                    .foregroundStyle(FL.textPrimary)
-                Text(emptyStateDetail)
-                    .font(FL.Font.body)
-                    .foregroundStyle(FL.textSecondary)
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
-                Button {
-                    wakeChrome()
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                        showSourceSwitcher = true
-                    }
-                } label: {
-                    Label("选择源", systemImage: "chevron.up.chevron.down")
-                        .font(FL.Font.bodyMedium)
-                        .padding(.horizontal, FL.Space.lg)
-                        .frame(height: 36)
+        // 标准空状态组件（HIG）：内容层不用玻璃卡片，唯一 prominent 动作「选择源」。
+        ContentUnavailableView {
+            Label("选择源开始", systemImage: "play.rectangle.on.rectangle")
+        } description: {
+            Text(emptyStateDetail)
+        } actions: {
+            Button {
+                wakeChrome()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                    showSourceSwitcher = true
                 }
-                .buttonStyle(.glass)
-                .accessibilityLabel("选择源")
-                .padding(.top, FL.Space.sm)
+            } label: {
+                Label("选择源", systemImage: "chevron.up.chevron.down")
             }
-            .padding(FL.Space.xl)
-            .frame(maxWidth: 420)
-            .flGlassCard()
+            .buttonStyle(.glassProminent)
+            .controlSize(.large)
+            .accessibilityLabel("选择源")
         }
+        .frame(maxWidth: 460)
     }
 
     private var emptyStateDetail: String {
@@ -200,16 +186,13 @@ struct RootView: View {
     // MARK: - 一条控制条（三组，一个 GlassEffectContainer，一片玻璃）
 
     private var controlBar: some View {
-        GlassEffectContainer(spacing: FL.Space.md) {
-            HStack(spacing: FL.Space.md) {
+        // 三组：源 / 插帧（出帧方式菜单 + 主分段 + 引擎菜单）/ 状态与动作。
+        // 出帧方式与引擎用标准菜单显示当前值，不再三组分段横排挤满 bar。
+        GlassEffectContainer(spacing: FL.Space.sm) {
+            HStack(spacing: FL.Space.sm) {
                 sourceButton
                 groupDivider
-                SegmentedControl(
-                    options: [("multiplier", "倍率"), ("targetFPS", "帧率")],
-                    selection: $model.outputMode
-                )
-                .help("出帧方式：按倍率 / 按特定帧率（显示器整除档）")
-                .accessibilityLabel("出帧方式")
+                outputModeMenu
                 if model.outputMode == "targetFPS" {
                     SegmentedControl(
                         options: targetTiers.map {
@@ -228,12 +211,7 @@ struct RootView: View {
                     .help("插帧模式（按倍率）")
                     .accessibilityLabel("插帧模式")
                 }
-                SegmentedControl(
-                    options: [("opticalFlow", "光流"), ("rife", "RIFE")],
-                    selection: engineSelection
-                )
-                .help("插帧引擎：光流（LLFI / MetalFlow）/ RIFE 神经插帧（仅 2× SDR，选它自动切 2×）")
-                .accessibilityLabel("插帧引擎")
+                engineMenu
                 groupDivider
                 fpsButton
                 volumeControl
@@ -261,6 +239,53 @@ struct RootView: View {
         }
     }
 
+    /// 出帧方式菜单：显示当前值（倍率/帧率），点开二选一（标准菜单带勾选）。
+    private var outputModeMenu: some View {
+        Menu {
+            Picker("出帧方式", selection: $model.outputMode) {
+                Text("按倍率").tag("multiplier")
+                Text("按特定帧率").tag("targetFPS")
+            }
+        } label: {
+            barMenuLabel(model.outputMode == "targetFPS" ? "帧率" : "倍率")
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("出帧方式：按倍率 / 按特定帧率（显示器整除档）")
+        .accessibilityLabel("出帧方式：\(model.outputMode == "targetFPS" ? "按特定帧率" : "按倍率")")
+    }
+
+    /// 引擎菜单：显示当前引擎（光流/RIFE），选 RIFE 自动切 2×（见 engineSelection）。
+    private var engineMenu: some View {
+        Menu {
+            Picker("插帧引擎", selection: engineSelection) {
+                Text("光流").tag("opticalFlow")
+                Text("RIFE 神经").tag("rife")
+            }
+        } label: {
+            barMenuLabel(model.interpEngine == "rife" ? "RIFE" : "光流")
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("插帧引擎：光流（LLFI / MetalFlow）/ RIFE 神经插帧（仅 2× SDR，选它自动切 2×）")
+        .accessibilityLabel("插帧引擎：\(model.interpEngine == "rife" ? "RIFE" : "光流")")
+    }
+
+    private func barMenuLabel(_ title: String) -> some View {
+        HStack(spacing: 3) {
+            Text(title).font(FL.Font.calloutMedium)
+            Image(systemName: "chevron.up.chevron.down")
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundStyle(FL.textTertiary)
+        }
+        .foregroundStyle(FL.textPrimary)
+        .padding(.horizontal, FL.Space.sm)
+        .frame(height: FL.Metric.controlHeight)
+        .contentShape(Capsule())
+    }
+
     private var groupDivider: some View {
         Rectangle()
             .fill(FL.hairline)
@@ -276,9 +301,9 @@ struct RootView: View {
                 Image(systemName: selectedSource?.kind.symbol ?? "play.rectangle.on.rectangle")
                     .font(.system(size: 14, weight: .medium))
                 Text(selectedSource?.title ?? "选择源")
-                    .font(FL.Font.bodyMedium)
+                    .font(FL.Font.calloutMedium)
                     .lineLimit(1)
-                    .frame(maxWidth: 96, alignment: .leading)
+                    .frame(maxWidth: 112, alignment: .leading)
                 Image(systemName: "chevron.up.chevron.down")
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(FL.textTertiary)
@@ -323,7 +348,7 @@ struct RootView: View {
         Binding(
             get: { model.sourceMuted ? 0 : model.sourceVolume },
             set: { value in
-                model.sourceVolume = value
+                model.sourceVolume = (value / 0.05).rounded() * 0.05
                 if value > 0 { model.sourceMuted = false }
             }
         )
@@ -341,7 +366,7 @@ struct RootView: View {
             showVolume.toggle()
         } label: {
             Image(systemName: volumeSymbol)
-                .font(.system(size: 15, weight: .medium))
+                .font(.system(size: 14, weight: .medium))
                 .foregroundStyle(showVolume ? FL.textPrimary : FL.textSecondary)
                 .frame(width: FL.Metric.iconButton, height: FL.Metric.iconButton)
                 .background(showVolume ? FL.surfaceHover : Color.clear, in: Circle())
@@ -358,32 +383,36 @@ struct RootView: View {
     }
 
     private var volumePopover: some View {
-        HStack(spacing: FL.Space.md) {
-            Button {
-                model.sourceMuted.toggle()
-            } label: {
-                Image(systemName: volumeSymbol)
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(model.sourceMuted ? FL.danger : FL.textSecondary)
-                    .frame(width: 28, height: 28)
-                    .contentShape(Circle())
-                    .contentTransition(.symbolEffect(.replace))
+        VStack(alignment: .leading, spacing: FL.Space.sm) {
+            HStack {
+                Text("源音量").font(FL.Font.title).foregroundStyle(FL.textPrimary)
+                Spacer()
+                Text("\(volumePercent)%")
+                    .font(FL.Font.captionMedium.monospacedDigit())
+                    .foregroundStyle(FL.textSecondary)
             }
-            .buttonStyle(.plain)
-            .help(model.sourceMuted ? "取消静音" : "静音")
-            .accessibilityLabel(model.sourceMuted ? "取消静音" : "静音")
-            Slider(value: volumeBinding, in: 0...1.5, step: 0.05)
-                .controlSize(.small)
-                .accessibilityLabel("源音量")
-                .accessibilityValue("\(volumePercent)%")
-            Text("\(volumePercent)%")
-                .font(FL.Font.captionMedium.monospacedDigit())
-                .foregroundStyle(FL.textSecondary)
-                .frame(width: 38, alignment: .trailing)
+            HStack(spacing: FL.Space.sm) {
+                Button {
+                    model.sourceMuted.toggle()
+                } label: {
+                    Image(systemName: volumeSymbol)
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(model.sourceMuted ? FL.danger : FL.textSecondary)
+                        .frame(width: 28, height: 28)
+                        .contentShape(Circle())
+                        .contentTransition(.symbolEffect(.replace))
+                }
+                .buttonStyle(.plain)
+                .help(model.sourceMuted ? "取消静音" : "静音")
+                .accessibilityLabel(model.sourceMuted ? "取消静音" : "静音")
+                Slider(value: volumeBinding, in: 0...1.5)  // 无 step=无刻度，5% 量化在 volumeBinding
+                    .controlSize(.small)
+                    .accessibilityLabel("源音量")
+                    .accessibilityValue("\(volumePercent)%")
+            }
         }
-        .padding(.horizontal, FL.Space.lg)
-        .padding(.vertical, FL.Space.md)
-        .frame(width: 248)
+        .padding(FL.Space.lg)
+        .frame(width: 260)
     }
 
     // ③ 唯一 prominent 动作：录制
@@ -422,7 +451,7 @@ struct RootView: View {
                             active: Bool = false, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: symbol)
-                .font(.system(size: 15, weight: .medium))
+                .font(.system(size: 14, weight: .medium))
                 .foregroundStyle(active ? FL.textPrimary : FL.textSecondary)
                 .frame(width: FL.Metric.iconButton, height: FL.Metric.iconButton)
                 .background(active ? FL.surfaceHover : Color.clear, in: Circle())
@@ -454,18 +483,18 @@ private struct SegmentedControl: View {
                 } label: {
                     Text(label)
                         .font(selection == value
-                              ? .system(.body, weight: .semibold)
-                              : FL.Font.bodyMedium)
+                              ? FL.Font.calloutSemibold
+                              : FL.Font.calloutMedium)
                         .foregroundStyle(selection == value ? FL.selectedText : FL.textSecondary)
                         .padding(.horizontal, FL.Space.sm)
-                        .frame(minWidth: 44)
+                        .frame(minWidth: 40)
                         .frame(height: FL.Metric.controlHeight)
                         .background {
                             if selection == value {
                                 Capsule()
                                     .fill(FL.selectedFill)
                                     .frame(height: FL.Metric.segmentedPillHeight)
-                                    .shadow(color: .black.opacity(0.18), radius: 4, y: 1)
+                                    .shadow(color: .black.opacity(0.12), radius: 3, y: 1)
                                     .matchedGeometryEffect(id: "pill", in: pill)
                             }
                         }
@@ -506,7 +535,7 @@ private struct StatsCard: View {
     let stats: PipelineStats
 
     var body: some View {
-        VStack(alignment: .leading, spacing: FL.Space.md) {
+        VStack(alignment: .leading, spacing: FL.Space.sm) {
             HStack(alignment: .top, spacing: FL.Space.lg) {
                 readout(value: "\(Int(stats.outFPS.rounded()))", unit: "fps", label: "出帧")
                 readout(value: String(format: "%.1f", stats.interpP50Ms), unit: "ms", label: "插帧 p50")
@@ -515,7 +544,7 @@ private struct StatsCard: View {
                 readout(value: "\(stats.dropped)", unit: "", label: "丢帧")
                 readout(value: String(format: "%.1f", stats.gpuMs), unit: "ms", label: "GPU")
             }
-            Divider().overlay(FL.hairline)
+            Divider()
             Text("入 \(Int(stats.inFPS.rounded())) · \(Int(stats.displayHz.rounded()))Hz · 延迟 \(String(format: "%.1f", stats.presentLatencyMs))ms")
                 .font(FL.Font.caption.monospacedDigit())
                 .foregroundStyle(FL.textSecondary)
@@ -526,7 +555,7 @@ private struct StatsCard: View {
                 .lineLimit(2)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(FL.Space.lg)
+        .padding(FL.Space.md)
         .frame(width: FL.Metric.statsWidth, alignment: .leading)
         .flGlassCard()
     }
@@ -559,8 +588,8 @@ private struct SourceSwitcher: View {
                 Text("\(model.sources.count) 个可用")
                     .font(FL.Font.caption).foregroundStyle(FL.textTertiary)
             }
-            .padding(.horizontal, FL.Space.xl)
-            .padding(.top, FL.Space.xl)
+            .padding(.horizontal, FL.Space.lg)
+            .padding(.top, FL.Space.lg)
             .padding(.bottom, FL.Space.md)
 
             if !model.hasCaptureCard {
@@ -600,12 +629,11 @@ private struct SourceSwitcher: View {
                     }
                 }
                 .padding(.horizontal, FL.Space.lg)
-                .padding(.bottom, FL.Space.xl)
+                .padding(.bottom, FL.Space.lg)
             }
             .frame(maxHeight: 460)
         }
         .frame(width: FL.Metric.sourceWidth)
-        .preferredColorScheme(.dark)
     }
 }
 
@@ -621,7 +649,7 @@ private struct SourceRow: View {
                 Image(systemName: item.kind.symbol)
                     .font(.system(size: 14, weight: .medium))
                     .foregroundStyle(selected ? FL.textPrimary : FL.textSecondary)
-                    .frame(width: 32, height: 32)
+                    .frame(width: 28, height: 28)
                     .background(selected ? FL.surfaceHover : FL.surface, in: Circle())
                 VStack(alignment: .leading, spacing: 1) {
                     Text(item.title)
@@ -641,7 +669,7 @@ private struct SourceRow: View {
                 }
             }
             .padding(.horizontal, FL.Space.md)
-            .frame(height: 48)
+            .frame(height: 44)
             .background(selected ? FL.surfaceHover : (hovering ? FL.surface : Color.clear),
                         in: RoundedRectangle(cornerRadius: FL.Radius.inner, style: .continuous))
             .contentShape(Rectangle())
@@ -679,7 +707,7 @@ private struct ControlPanel: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            Divider().overlay(FL.hairline)
+            Divider()
 
             // 常用快捷开关（看片时顺手切；强度/滑杆等详细参数在设置中心）
             VStack(alignment: .leading, spacing: FL.Space.md) {
@@ -692,7 +720,7 @@ private struct ControlPanel: View {
                             isOn: $model.showHUD)
             }
 
-            Divider().overlay(FL.hairline)
+            Divider()
 
             HStack(spacing: FL.Space.sm) {
                 quickButton("截图", symbol: "camera") { model.onScreenshot?() }
@@ -707,16 +735,16 @@ private struct ControlPanel: View {
                     .frame(maxWidth: .infinity)
                     .frame(height: 32)
             }
-            .buttonStyle(.glass)
+            .buttonStyle(.bordered)
+            .controlSize(.large)
             .accessibilityLabel("打开设置中心")
 
             Text("详细参数在设置中心：插帧 / 超分 / 滤镜 / HDR 观感 / 录制 / 音频混音 / 配置文件 / 全局热键 / 能力自检。")
                 .font(FL.Font.caption).foregroundStyle(FL.textTertiary)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(FL.Space.xl)
+        .padding(FL.Space.lg)
         .frame(width: FL.Metric.panelWidth)
-        .preferredColorScheme(.dark)
     }
 
     private func quickButton(_ title: String, symbol: String, action: @escaping () -> Void) -> some View {
@@ -726,7 +754,8 @@ private struct ControlPanel: View {
                 .frame(maxWidth: .infinity)
                 .frame(height: 32)
         }
-        .buttonStyle(.glass)
+        .buttonStyle(.bordered)
+        .controlSize(.large)
         .accessibilityLabel(title)
     }
 }

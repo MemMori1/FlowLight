@@ -125,3 +125,24 @@ MetalFlow 3× · 3.00× → 72fps（源 23.98fps 实测）
 - [ ] 颜色语义化，accent 不滥用，状态不只靠颜色
 - [ ] 图标按钮全有 accessibilityLabel；键盘可达；Reduce Motion 生效
 - [ ] 远程截不了图时明说未目检，请用户本地看 bar 居中与 popover 锚点
+
+## v0.17 HIG 全面优化（2027-01-02）
+
+审计（hig42 checklist）发现并修复：
+1. 底部条三组分段横排（倍率/帧率 + 6 档模式 + 引擎）总宽超 960 最小窗宽、
+   层级扁平。改为：源 ｜ 出帧方式菜单（显示当前值）+ 主分段 + 引擎菜单 ｜
+   fps/音量/录制/全屏/控制。菜单是 macOS 标准组件、带勾选、键盘可达；
+   当前值仍常驻可见，不藏进二级页面。bar 高 52→48、控件 40→36、
+   分段字号 body→callout、格宽 44→40，960 窗宽完整容纳。
+2. 空状态原是玻璃卡片（玻璃用在内容层，违反 HIG）→ 标准
+   `ContentUnavailableView` + 唯一 `glassProminent` 动作。
+3. 控制 popover 内按钮原用 `.glass`（popover 已是系统材质，玻璃叠玻璃）
+   → `.bordered` large；popover 去掉强制深色、走语义色随窗口外观。
+4. 颜色去硬编码：系统红/橙改 `Color.red/.orange`，文字改
+   `.primary/.secondary/tertiaryLabelColor` 语义色（玻璃上保持 vibrancy），
+   分隔线 `separatorColor`，次级面 `primary.opacity`。
+5. 设置侧边栏改系统设置式彩色图标块（22pt 圆角 6 + 白符号，系统色），
+   分组表单/mini 开关/记住选中项不变；音量 popover 加标题与读数行；
+   读数卡收紧（宽 248、title3 数字）；动效改 `.smooth`，Reduce Motion 保留。
+6. 未目检：远程截不了图，bar 瘦身后观感、菜单锚点、空状态与设置侧边栏
+   需用户本地确认。

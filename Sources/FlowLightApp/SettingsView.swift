@@ -13,6 +13,7 @@ struct SettingsView: View {
         let id: String
         let title: String
         let icon: String
+        let color: Color
     }
     private struct Group: Identifiable {
         let id: String
@@ -21,20 +22,20 @@ struct SettingsView: View {
     }
     private let groups: [Group] = [
         Group(id: "picture", title: "画面", items: [
-            Item(id: "interp", title: "插帧", icon: "film.stack"),
-            Item(id: "upscale", title: "超分", icon: "wand.and.stars"),
-            Item(id: "framing", title: "画面", icon: "crop"),
-            Item(id: "filters", title: "滤镜", icon: "camera.filters"),
-            Item(id: "hdr", title: "HDR", icon: "sun.max"),
+            Item(id: "interp", title: "插帧", icon: "film.stack", color: .blue),
+            Item(id: "upscale", title: "超分", icon: "wand.and.stars", color: .purple),
+            Item(id: "framing", title: "画面", icon: "crop", color: .teal),
+            Item(id: "filters", title: "滤镜", icon: "camera.filters", color: .pink),
+            Item(id: "hdr", title: "HDR", icon: "sun.max", color: .orange),
         ]),
         Group(id: "output", title: "输出", items: [
-            Item(id: "record", title: "录制", icon: "record.circle"),
-            Item(id: "audio", title: "音频", icon: "speaker.wave.2"),
+            Item(id: "record", title: "录制", icon: "record.circle", color: .red),
+            Item(id: "audio", title: "音频", icon: "speaker.wave.2.fill", color: .green),
         ]),
         Group(id: "general", title: "通用", items: [
-            Item(id: "profiles", title: "配置文件", icon: "person.crop.rectangle.stack"),
-            Item(id: "hotkeys", title: "快捷键", icon: "keyboard"),
-            Item(id: "about", title: "关于", icon: "info.circle"),
+            Item(id: "profiles", title: "配置文件", icon: "person.crop.rectangle.stack", color: .indigo),
+            Item(id: "hotkeys", title: "快捷键", icon: "keyboard", color: .gray),
+            Item(id: "about", title: "关于", icon: "info.circle", color: .gray),
         ]),
     ]
     private var selectedTitle: String {
@@ -47,14 +48,22 @@ struct SettingsView: View {
                 ForEach(groups) { group in
                     Section(group.title) {
                         ForEach(group.items) { item in
-                            Label(item.title, systemImage: item.icon)
-                                .tag(item.id)
+                            HStack(spacing: 8) {
+                                Image(systemName: item.icon)
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 22, height: 22)
+                                    .background(item.color.gradient,
+                                                in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                Text(item.title)
+                            }
+                            .tag(item.id)
                         }
                     }
                 }
             }
             .listStyle(.sidebar)
-            .navigationSplitViewColumnWidth(min: 170, ideal: 190, max: 240)
+            .navigationSplitViewColumnWidth(min: 180, ideal: 200, max: 240)
         } detail: {
             detail
                 .navigationTitle(selectedTitle)
@@ -414,7 +423,11 @@ struct SettingsView: View {
                 Spacer()
                 Text(text).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
             }
-            Slider(value: value, in: range, step: step).controlSize(.small)
+            // 不传 step 去掉刻度线，步进在绑定里量化
+            Slider(value: Binding(
+                get: { value.wrappedValue },
+                set: { value.wrappedValue = ($0 / step).rounded() * step }
+            ), in: range).controlSize(.small)
         }
     }
 
@@ -446,7 +459,7 @@ struct SettingsView: View {
                 Button {
                     model.onHotkeyChange?(action, nil)
                 } label: {
-                    Image(systemName: "xmark.circle")
+                    Image(systemName: "xmark.circle.fill")
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("清除 \(label) 热键")

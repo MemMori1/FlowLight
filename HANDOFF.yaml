@@ -5,13 +5,13 @@
 #   - 已验证什么 → verified（带命令 + 数字 + 日期）
 #   - 进行中 / 下一步 → next
 #   - 已知问题 / 踩过的坑 → known_issues / pitfalls（后来者别再踩）
-# 更新时间：2027-01-02 22:04 (+08:00)（音量改喇叭 popover v0.16.5）
+# 更新时间：2027-01-02 22:12 (+08:00)（HIG 全面优化+去滑杆刻度 v0.17.1）
 # ============================================================================
 
 meta:
   project: FlowLight（流光）— Mac 实时采集 · 插帧 · 超分 · 录制
-  updated_at: "2027-01-02T22:04:00+08:00"
-  updated_by: 缪 / Muse（01-02 全天迭代至 v0.16.5 音量喇叭 popover）
+  updated_at: "2027-01-02T22:20:00+08:00"
+  updated_by: 缪 / Muse（01-02 全天迭代至 v0.17.1 HIG 全面优化+去滑杆刻度）
   workspace: /Volumes/其它/streaming
   code_root: /Volumes/其它/streaming/FlowLight
   docs:
@@ -31,7 +31,7 @@ meta:
 howto:
   env: "export CLANG_MODULE_CACHE_PATH=/tmp/mc SWIFT_MODULECACHE_PATH=/tmp/sc"
   build: "cd FlowLight && swift build --disable-sandbox --scratch-path /tmp/fl-build"
-  test: "swift test --disable-sandbox --scratch-path /tmp/fl-build   # 167 tests（v0.16.5）"
+  test: "swift test --disable-sandbox --scratch-path /tmp/fl-build   # 167 tests（v0.17.1）"
   run_app: "/tmp/fl-build/debug/FlowLight   # 或 swift run FlowLight"
   bench: "/tmp/fl-build/debug/flowlight-bench <cmd>"
   bench_cmds:
@@ -444,8 +444,15 @@ changelog:
       - "popover 打开期间 chrome 不自动隐藏(showVolume 纳入 scheduleHide 守卫+onChange wake)，Esc 先关音量 popover。备份 Sources.bak-volumepop-20270102-2202"
       - "验证：swift build过(仅既有警告)、167 tests全过；稳定签名v0.16.5 build44装/Applications单实例pid10891权限正常无弹窗，启动自动恢复Infuse定帧80。未验证：喇叭钮/popover观感待用户本地看(远程截不了图)"
 
+  - date: "2027-01-02 22:12"
+    summary: "HIG 全面优化 v0.17.1：底部条瘦身+标准组件+语义色+去滑杆刻度"
+    changes:
+      - "用户嫌 UI 丑要求 skill 优化。按 hig42 全面审计底部条/控制/设置/空状态：底部条三组分段横排总宽超960最小窗宽，改源|出帧方式菜单(显示当前值)+主分段+引擎菜单|fps/音量/录制/全屏/控制，当前值常驻可见不藏二级；bar高52→48、控件40→36、分段callout字号格宽40"
+      - "空状态玻璃卡片(玻璃用在内容层违反HIG)→标准ContentUnavailableView+glassProminent唯一动作；控制popover内.glass按钮(玻璃叠玻璃)→.bordered large，popover去强制深色走语义色；颜色去硬编码(Color.red/.orange、primary/secondary/tertiaryLabelColor、separatorColor)；设置侧边栏系统设置式彩色图标块22pt；音量popover加标题读数行；读数卡收紧248宽；动效.smooth，Reduce Motion保留。docs/UI-DESIGN.md追加v0.17审计记录"
+      - "验证：swift build过(仅既有main-actor警告)、167 tests全过；稳定签名v0.17.1 build46(SSH钥匙串锁走一次性LaunchAgent图形会话打包后移除)装/Applications单实例pid13751，权限正常，启动自动恢复Infuse定帧80。用户追加：所有滑杆刻度丑——三处Slider(音量/设置/FLSliderRow)去掉step刻度线，步进改绑定量化数值仍整。未验证：远程截不了图，bar瘦身观感/菜单锚点/空状态/设置侧边栏/滑杆无刻度待用户本地看"
+
 next:
-  - { id: 1, prio: P1, item: "用户复验 v0.16.5：喇叭钮+音量popover观感、自动恢复上次源(已实证Infuse)、空状态引导、控制popover快捷；定帧80全屏卡顿/字幕/崩溃出问题读diagnostics.log与DiagnosticReports最新ips" }
+  - { id: 1, prio: P1, item: "用户复验 v0.17.1 HIG优化+滑杆无刻度：底部条瘦身(出帧方式/引擎菜单+主分段)观感、空状态、控制popover、设置侧边栏彩色图标、音量popover；定帧80全屏卡顿/字幕/崩溃出问题读diagnostics.log与DiagnosticReports最新ips" }
   - { id: 2, prio: P1, item: "无纹理纯色物体的遮挡（光流固有短板）：确认接受，或加静态物体兜底" }
   - { id: 3, prio: P1, item: "soak 8h（现在 40 分钟已验证内存持平）" }
   - { id: 4, prio: P2, item: "P5 收尾：Developer ID 签名 + notarytool 公证（需证书）、DMG、兼容矩阵（M1–M4 / macOS 26.x）、Beta" }
@@ -456,5 +463,5 @@ files_hint:
   kit: "Sources/FlowLightKit/{Core,Scheduling,Capability,Capture,Interpolation,Upscaling,Audio,Recording,Settings,Diagnostics}"
   app: "Sources/FlowLightApp/{AppDelegate,AppModel,RootView,MetalPreviewView,PipelineCoordinator,HUDView,ShaderSource,main}"
   bench: "Sources/FlowLightBench/main.swift"
-  tests: "Tests/FlowLightTests（167，v0.16.5）"
+  tests: "Tests/FlowLightTests（167，v0.17.1）"
   docs_scripts: ".build/md2docx.py（md → docx 排版脚本，用 --scratch 方式跑 python）"

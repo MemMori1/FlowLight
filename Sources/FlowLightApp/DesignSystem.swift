@@ -4,18 +4,20 @@ import SwiftUI
 /// 一条底部居中玻璃控制条；玻璃只在功能层且同组一个 GlassEffectContainer；
 /// 字号用 macOS 文本样式（正文 13 / 说明 11 / 最小 10），颜色语义化、accent 克制。
 enum FL {
-    // MARK: 颜色（白为主；红只给录制这一个 prominent 动作；选中白药丸黑字）
-    static let danger = Color(red: 1.0, green: 0.27, blue: 0.23)   // 系统红（深色）
-    static let warn = Color(red: 1.0, green: 0.62, blue: 0.04)     // 系统橙，配图标+文字
-    static let textPrimary = Color.white.opacity(0.96)
-    static let textSecondary = Color.white.opacity(0.68)
-    static let textTertiary = Color.white.opacity(0.46)
-    static let selectedFill = Color.white  // 苹果音乐式实色药丸，不透、不玻璃
-    static let segmentedTrack = Color.white.opacity(0.14)  // 实色灰轨道（非玻璃）
-    static let selectedText = Color.black.opacity(0.86)
-    static let surface = Color.white.opacity(0.08)       // popover 内次级面（非玻璃）
-    static let surfaceHover = Color.white.opacity(0.13)
-    static let hairline = Color.white.opacity(0.12)
+    // MARK: 颜色（语义色优先，不硬编码系统色值；红只给录制这一个 prominent 动作）
+    // 主窗口强制深色（影院黑），.primary/.secondary 在玻璃上保持 vibrancy；
+    // popover 同样走语义色，跟随窗口外观，不再写死白字。
+    static let danger = Color.red
+    static let warn = Color.orange   // 配图标+文字，不只靠颜色
+    static let textPrimary = Color.primary
+    static let textSecondary = Color.secondary
+    static let textTertiary = Color(nsColor: .tertiaryLabelColor)
+    static let selectedFill = Color.white.opacity(0.94)  // 分段选中实色药丸（苹果音乐式）
+    static let segmentedTrack = Color.primary.opacity(0.10)
+    static let selectedText = Color.black.opacity(0.85)
+    static let surface = Color.primary.opacity(0.06)       // popover 内次级面（非玻璃）
+    static let surfaceHover = Color.primary.opacity(0.10)
+    static let hairline = Color(nsColor: .separatorColor)
 
     // MARK: 间距
     enum Space {
@@ -37,28 +39,31 @@ enum FL {
         static let title = SwiftUI.Font.headline                    // Bold 13
         static let body = SwiftUI.Font.body                         // 13
         static let bodyMedium = SwiftUI.Font.system(.body, weight: .medium)
+        static let callout = SwiftUI.Font.callout                   // 12
+        static let calloutMedium = SwiftUI.Font.system(.callout, weight: .medium)
+        static let calloutSemibold = SwiftUI.Font.system(.callout, weight: .semibold)
         static let caption = SwiftUI.Font.caption                   // 11
         static let captionMedium = SwiftUI.Font.system(.caption, weight: .medium)
         static let fps = SwiftUI.Font.system(.title3, design: .rounded, weight: .semibold).monospacedDigit()
-        static let readout = SwiftUI.Font.system(.title2, design: .rounded, weight: .semibold).monospacedDigit()
+        static let readout = SwiftUI.Font.system(.title3, design: .rounded, weight: .semibold).monospacedDigit()
     }
 
     // MARK: 动效（.smooth 弹簧；Reduce Motion 时调用方降为淡入淡出）
-    static let chromeAnimation = Animation.spring(response: 0.4, dampingFraction: 0.9)
+    static let chromeAnimation = Animation.smooth(duration: 0.35)
     static let hoverAnimation = Animation.easeOut(duration: 0.12)
 
     enum Metric {
-        static let barHeight: CGFloat = 52
-        static let controlHeight: CGFloat = 40   // large 档，命中区 > HIG 最小 28
-        static let iconButton: CGFloat = 40
-        static let recordDisc: CGFloat = 28   // 录制红盘视觉尺寸（命中区仍 40）
-        static let recordGlyph: CGFloat = 10  // 红盘内白点
-        static let recordStop: CGFloat = 9    // 录制中停止方块
-        static let segmentedPillHeight: CGFloat = 34  // 轨道内实色药丸（内缩）
+        static let barHeight: CGFloat = 48
+        static let controlHeight: CGFloat = 36   // extraLarge 档，命中区 > HIG 最小 28
+        static let iconButton: CGFloat = 36
+        static let recordDisc: CGFloat = 24   // 录制红盘视觉尺寸（命中区仍 36）
+        static let recordGlyph: CGFloat = 8   // 红盘内白点
+        static let recordStop: CGFloat = 8    // 录制中停止方块
+        static let segmentedPillHeight: CGFloat = 30  // 轨道内实色药丸（内缩，同心）
         static let edge: CGFloat = 20            // bar 距窗口底边
-        static let panelWidth: CGFloat = 320
-        static let sourceWidth: CGFloat = 340
-        static let statsWidth: CGFloat = 272
+        static let panelWidth: CGFloat = 300
+        static let sourceWidth: CGFloat = 320
+        static let statsWidth: CGFloat = 248
     }
     /// 鼠标静止多久隐藏 chrome（秒）
     static let chromeIdleSeconds: Double = 2.8
@@ -114,7 +119,12 @@ struct FLSliderRow: View {
                     .font(FL.Font.captionMedium.monospacedDigit())
                     .foregroundStyle(FL.textSecondary)
             }
-            Slider(value: $value, in: range, step: step)
+            // 不传 step：macOS 带步进的滑杆会画刻度线（用户嫌丑）；
+            // 步进改在绑定里量化，数值仍干净、轨道无刻度。
+            Slider(value: Binding(
+                get: { value },
+                set: { value = ($0 / step).rounded() * step }
+            ), in: range)
                 .controlSize(.small)
         }
     }
@@ -139,7 +149,7 @@ struct FLToggleRow: View {
             Toggle("", isOn: $isOn)
                 .labelsHidden()
                 .toggleStyle(.switch)
-                .controlSize(.small)
+                .controlSize(.mini)
                 .accessibilityLabel(label)
         }
         .frame(minHeight: 28)
