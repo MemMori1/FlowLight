@@ -8,9 +8,9 @@ struct MetalPreviewRepresentable: NSViewRepresentable {
     func updateNSView(_ nsView: NSView, context: Context) {}
 }
 
-/// FlowLight 主界面：影院黑 · 企业级（见 docs/UI-DESIGN.md）。
-/// 全屏画面 + 浮动 chrome（顶栏 / 读数卡 / 底部控制条 / 右侧面板），鼠标静止自动隐藏。
-/// 全部功能绑定与旧三栏版一致：源 / 插帧 / 超分 / HDR / 录制 / 音频 / 诊断。
+/// FlowLight 主界面：Liquid Glass（macOS 26）· 简洁大气（见 docs/UI-DESIGN.md）。
+/// 画面全屏最大；控件是悬浮玻璃胶囊，鼠标静止自动隐藏。无顶栏、无压暗渐变。
+/// 全部功能绑定不变：源 / 插帧 / 超分 / HDR / 录制 / 音频 / 诊断。
 struct RootView: View {
     @ObservedObject var model: AppModel
     let preview: MetalPreviewView
@@ -27,22 +27,16 @@ struct RootView: View {
                 .background(Color.black)
                 .ignoresSafeArea()
 
-            // 顶部渐变压暗，保证顶栏可读（不挡画面主体）
-            VStack {
-                LinearGradient(colors: [.black.opacity(0.62), .clear],
-                               startPoint: .top, endPoint: .bottom)
-                    .frame(height: 110)
-                Spacer()
-                LinearGradient(colors: [.clear, .black.opacity(0.62)],
-                               startPoint: .top, endPoint: .bottom)
-                    .frame(height: 132)
-            }
-            .ignoresSafeArea()
-            .allowsHitTesting(false)
-            .opacity(chromeVisible ? 1 : 0)
-
             VStack(spacing: 0) {
-                topBar
+                // 顶部：左源信息（纯文字），右玻璃圆钮
+                HStack(alignment: .top, spacing: FL.Space.md) {
+                    sourceInfo
+                    Spacer()
+                    topButtons
+                }
+                .padding(.horizontal, FL.Metric.edge)
+                .padding(.top, FL.Metric.edge)
+
                 HStack(alignment: .top, spacing: FL.Space.lg) {
                     if model.showHUD {
                         StatsCard(stats: model.stats, chain: model.hdrChain)
@@ -53,18 +47,21 @@ struct RootView: View {
                             .transition(panelTransition)
                     }
                 }
-                .padding(.horizontal, FL.Space.xl)
+                .padding(.horizontal, FL.Metric.edge)
                 .padding(.top, FL.Space.lg)
+
                 Spacer()
+
                 if let notice = model.stats.notice {
                     NoticeBanner(text: notice)
                         .padding(.bottom, FL.Space.md)
                 }
                 controlBar
-                    .padding(.horizontal, FL.Space.xl)
-                    .padding(.bottom, FL.Space.xl)
+                    .padding(.horizontal, FL.Metric.edge)
+                    .padding(.bottom, FL.Metric.edge)
             }
             .opacity(chromeVisible ? 1 : 0)
+            .scaleEffect(chromeVisible || reduceMotion ? 1 : 0.995)
             .allowsHitTesting(chromeVisible)
         }
         .frame(minWidth: 960, minHeight: 600)
@@ -130,285 +127,258 @@ struct RootView: View {
         DispatchQueue.main.asyncAfter(deadline: .now() + FL.chromeIdleSeconds, execute: work)
     }
 
-    // MARK: - 顶栏
+    // MARK: - 顶部
 
     private var selectedSource: SourceItem? {
         model.sources.first { $0.id == model.selectedID }
     }
 
-    private var topBar: some View {
-        HStack(spacing: FL.Space.md) {
+    /// 左上纯文字：源名 + 模式 · 计划（+录制状态），靠文字阴影可读，不占玻璃。
+    private var sourceInfo: some View {
+        VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: FL.Space.sm) {
-                Image(systemName: "waveform.path")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(FL.accent)
-                Text("FlowLight")
-                    .font(FL.Font.brand)
-                    .foregroundStyle(FL.textPrimary)
-                Text("流光")
-                    .font(FL.Font.caption)
-                    .foregroundStyle(FL.textTertiary)
-            }
-            Divider().frame(height: 18).overlay(FL.stroke)
-            VStack(alignment: .leading, spacing: 1) {
                 Text(selectedSource?.title ?? model.stats.sourceLabel)
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(FL.textPrimary)
+                    .lineLimit(1)
+                if model.isRecording {
+                    HStack(spacing: 5) {
+                        Circle().fill(FL.danger).frame(width: 8, height: 8)
+                        Text("REC")
+                            .font(.system(size: 11, weight: .bold, design: .monospaced))
+                            .foregroundStyle(FL.textPrimary)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .glassEffect(.regular.tint(FL.danger.opacity(0.35)), in: Capsule())
+                }
+            }
+            Text("\(model.stats.modeLabel) · \(model.stats.planLabel)")
+                .font(FL.Font.caption)
+                .foregroundStyle(FL.textSecondary)
+                .lineLimit(1)
+        }
+        .shadow(color: .black.opacity(0.55), radius: 8, y: 1)
+        .frame(maxWidth: 420, alignment: .leading)
+    }
+
+    private var topButtons: some View {
+        GlassEffectContainer(spacing: 10) {
+            HStack(spacing: 10) {
+                GlassIconButton(symbol: "gauge.with.dots.needle.50percent",
+                                help: "读数（⌘I）", active: model.showHUD) {
+                    model.showHUD.toggle()
+                }
+                GlassIconButton(symbol: "slider.horizontal.3",
+                                help: "控制面板（⌘.）", active: showPanel) {
+                    withAnimation(chromeAnim) { showPanel.toggle() }
+                }
+                GlassIconButton(symbol: "arrow.up.left.and.arrow.down.right",
+                                help: "全屏（⌃⌘F）", active: false) {
+                    NSApp.keyWindow?.toggleFullScreen(nil)
+                }
+            }
+        }
+    }
+
+    // MARK: - 底部悬浮玻璃胶囊组
+
+    private var controlBar: some View {
+        GlassEffectContainer(spacing: 12) {
+            HStack(spacing: 12) {
+                sourceCapsule
+                SegmentedControl(
+                    options: [("auto", "自动"), ("adaptive", "自适应"), ("off", "直通"),
+                              ("x2", "2×"), ("x3", "3×"), ("x4", "4×")],
+                    selection: $model.interpolationMode,
+                    onGlass: true
+                )
+                .help("插帧模式")
+                qualityCapsule
+                Spacer(minLength: 0)
+                fpsCapsule
+                recordButton
+            }
+        }
+    }
+
+    private var sourceCapsule: some View {
+        Button {
+            showSourceSwitcher.toggle()
+        } label: {
+            HStack(spacing: FL.Space.sm) {
+                Image(systemName: selectedSource?.kind.symbol ?? "square.grid.3x3")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(FL.accent)
+                Text(selectedSource?.title ?? "选择源")
                     .font(FL.Font.bodyMedium)
                     .foregroundStyle(FL.textPrimary)
                     .lineLimit(1)
-                Text("\(model.stats.modeLabel) · \(model.stats.planLabel)")
-                    .font(FL.Font.caption)
-                    .foregroundStyle(FL.textSecondary)
-                    .lineLimit(1)
+                    .frame(maxWidth: 132, alignment: .leading)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(FL.textTertiary)
             }
-            Chip(text: model.hdrChain, symbol: "sparkles", tint: FL.accent)
-            Spacer()
-            if model.isRecording {
-                HStack(spacing: FL.Space.sm) {
-                    Circle().fill(FL.danger).frame(width: 9, height: 9)
-                    Text("REC").font(.system(size: 12, weight: .bold, design: .monospaced))
-                        .foregroundStyle(FL.textPrimary)
-                }
-                .padding(.horizontal, FL.Space.md)
-                .padding(.vertical, 6)
-                .flFloating(cornerRadius: FL.Radius.capsule)
-            }
-            IconButton(symbol: "gauge.with.dots.needle.50percent",
-                       help: "读数（⌘I）", active: model.showHUD) {
-                model.showHUD.toggle()
-            }
-            IconButton(symbol: "sidebar.right",
-                       help: "面板（⌘.）", active: showPanel) {
-                withAnimation(chromeAnim) { showPanel.toggle() }
-            }
-            IconButton(symbol: "arrow.up.left.and.arrow.down.right",
-                       help: "全屏（⌃⌘F）", active: false) {
-                NSApp.keyWindow?.toggleFullScreen(nil)
-            }
+            .padding(.horizontal, FL.Space.lg)
+            .frame(height: FL.Metric.controlHeight)
+            .contentShape(Capsule())
         }
-        .padding(.horizontal, FL.Space.lg)
-        .padding(.vertical, FL.Space.sm)
-        .flFloating(cornerRadius: FL.Radius.bar)
-        .padding(.horizontal, FL.Space.xl)
-        .padding(.top, FL.Space.lg)
+        .buttonStyle(.plain)
+        .flGlassCapsule()
+        .help("切换源（采集卡 / 屏幕 / 窗口 / 测试图案）")
+        .popover(isPresented: $showSourceSwitcher, arrowEdge: .bottom) {
+            SourceSwitcher(model: model) { showSourceSwitcher = false }
+        }
     }
 
-    // MARK: - 底部控制条
-
-    private var controlBar: some View {
-        HStack(spacing: 10) {
-            // 源切换
-            Button {
-                showSourceSwitcher.toggle()
-            } label: {
-                HStack(spacing: FL.Space.sm) {
-                    Image(systemName: selectedSource?.kind.symbol ?? "square.grid.3x3")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(FL.accent)
-                    Text(selectedSource?.title ?? "选择源")
-                        .font(FL.Font.bodyMedium)
-                        .foregroundStyle(FL.textPrimary)
-                        .lineLimit(1)
-                        .frame(maxWidth: 150, alignment: .leading)
-                    Image(systemName: "chevron.up.chevron.down")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(FL.textTertiary)
-                }
-                .padding(.horizontal, FL.Space.md)
-                .frame(height: FL.Metric.controlHeight)
-                .contentShape(Rectangle())
+    /// 超分 + HDR 一组玻璃胶囊，选中态白药丸。
+    private var qualityCapsule: some View {
+        HStack(spacing: 2) {
+            capsuleToggle(symbol: "sparkles", label: "超分", isOn: model.metalFX,
+                          help: "MetalFX 超分") {
+                model.metalFX.toggle()
             }
-            .buttonStyle(.plain)
-            .flControlBackground()
-            .help("切换源（采集卡 / 屏幕 / 窗口 / 测试图案）")
-            .popover(isPresented: $showSourceSwitcher, arrowEdge: .bottom) {
-                SourceSwitcher(model: model) { showSourceSwitcher = false }
-            }
-
-            BarDivider()
-
-            // 插帧分段
-            SegmentedControl(
-                options: [("auto", "自动"), ("adaptive", "自适应"), ("off", "直通"),
-                          ("x2", "2×"), ("x3", "3×"), ("x4", "4×")],
-                selection: $model.interpolationMode
-            )
-            .help("插帧模式")
-
-            // 超分开关 chip
-            ToggleChip(symbol: "sparkles", label: "超分", isOn: $model.metalFX)
-                .help("MetalFX 超分")
-
-            // HDR 入口（开面板）
-            Button {
+            capsuleToggle(symbol: "sun.max", label: "HDR", isOn: model.toneMapHDR,
+                          help: "HDR 观感（参考白 / 峰值 / 曝光）") {
                 withAnimation(chromeAnim) { showPanel = true }
-            } label: {
-                HStack(spacing: FL.Space.xs) {
-                    Image(systemName: "sun.max")
-                        .font(.system(size: 12, weight: .medium))
-                    Text("HDR").font(FL.Font.bodyMedium)
-                }
-                .foregroundStyle(model.toneMapHDR ? FL.accent : FL.textPrimary)
-                .padding(.horizontal, FL.Space.md)
-                .frame(height: FL.Metric.controlHeight)
-                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .flControlBackground(selected: model.toneMapHDR)
-            .help("HDR 观感（参考白 / 峰值 / 曝光）")
-
-            BarDivider()
-
-            // 出帧大读数
-            VStack(alignment: .trailing, spacing: 0) {
-                HStack(alignment: .firstTextBaseline, spacing: 3) {
-                    Text("\(Int(model.stats.outFPS.rounded()))")
-                        .font(.system(size: 20, weight: .semibold).monospacedDigit())
-                        .foregroundStyle(FL.textPrimary)
-                    Text("fps").font(FL.Font.readoutUnit).foregroundStyle(FL.textTertiary)
-                }
-                Text("p50 \(String(format: "%.1f", model.stats.interpP50Ms))ms")
-                    .font(FL.Font.caption.monospacedDigit())
-                    .foregroundStyle(FL.textSecondary)
-            }
-            .frame(minWidth: 64, alignment: .trailing)
-
-            // 截图
-            IconButton(symbol: "camera", help: "截图（⌘⇧S）", active: false, size: FL.Metric.controlHeight) {
-                model.onScreenshot?()
-            }
-
-            // 录制圆钮
-            Button {
-                model.onToggleRecord?()
-            } label: {
-                ZStack {
-                    Circle()
-                        .strokeBorder(FL.strokeStrong, lineWidth: 2)
-                        .frame(width: 40, height: 40)
-                    if model.isRecording {
-                        RoundedRectangle(cornerRadius: 4)
-                            .fill(FL.danger)
-                            .frame(width: 16, height: 16)
-                    } else {
-                        Circle()
-                            .fill(FL.danger)
-                            .frame(width: 30, height: 30)
-                    }
-                }
-                .contentShape(Circle())
-            }
-            .buttonStyle(.plain)
-            .help(model.isRecording ? "停止录制（⌘R）" : "开始录制（⌘R）")
         }
-        .padding(.horizontal, FL.Space.md)
-        .padding(.vertical, 10)
-        .flFloating(cornerRadius: FL.Radius.bar)
+        .padding(4)
+        .flGlassCapsule()
+    }
+
+    private func capsuleToggle(symbol: String, label: String, isOn: Bool,
+                               help: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: symbol).font(.system(size: 12, weight: .semibold))
+                Text(label).font(FL.Font.bodyMedium)
+            }
+            .foregroundStyle(isOn ? Color.black.opacity(0.85) : FL.textPrimary)
+            .padding(.horizontal, 14)
+            .frame(height: 36)
+            .background(isOn ? Color.white.opacity(0.92) : Color.clear, in: Capsule())
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .help(help)
+    }
+
+    private var fpsCapsule: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 4) {
+            Text("\(Int(model.stats.outFPS.rounded()))")
+                .font(FL.Font.fps)
+                .foregroundStyle(FL.textPrimary)
+            Text("fps").font(FL.Font.readoutUnit).foregroundStyle(FL.textSecondary)
+            Text("· \(String(format: "%.1f", model.stats.interpP50Ms))ms")
+                .font(FL.Font.caption.monospacedDigit())
+                .foregroundStyle(FL.textSecondary)
+        }
+        .padding(.horizontal, FL.Space.lg)
+        .frame(height: FL.Metric.controlHeight)
+        .flGlassCapsule()
+        .help("出帧帧率 · 插帧 p50 延迟")
+    }
+
+    private var recordButton: some View {
+        Button {
+            model.onToggleRecord?()
+        } label: {
+            ZStack {
+                if model.isRecording {
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .fill(Color.white)
+                        .frame(width: 17, height: 17)
+                } else {
+                    Circle().fill(FL.danger).frame(width: 20, height: 20)
+                }
+            }
+            .frame(width: 52, height: 52)
+            .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .glassEffect(
+            model.isRecording
+                ? .regular.tint(FL.danger.opacity(0.55)).interactive()
+                : .regular.interactive(),
+            in: Circle()
+        )
+        .help(model.isRecording ? "停止录制（⌘R）" : "开始录制（⌘R）")
     }
 }
 
 // MARK: - 小组件
 
-private struct BarDivider: View {
-    var body: some View {
-        Divider().frame(height: 24).overlay(FL.stroke)
-    }
-}
-
-private struct Chip: View {
-    let text: String
-    let symbol: String
-    let tint: Color
-    var body: some View {
-        HStack(spacing: FL.Space.xs) {
-            Image(systemName: symbol).font(.system(size: 10, weight: .semibold))
-            Text(text).font(FL.Font.captionMedium.monospacedDigit()).lineLimit(1)
-        }
-        .foregroundStyle(tint)
-        .padding(.horizontal, FL.Space.sm)
-        .padding(.vertical, 4)
-        .background(tint.opacity(0.12), in: Capsule())
-        .overlay(Capsule().strokeBorder(tint.opacity(0.30), lineWidth: 1))
-    }
-}
-
-private struct IconButton: View {
+private struct GlassIconButton: View {
     let symbol: String
     let help: String
     let active: Bool
-    var size: CGFloat = FL.Metric.iconButton
     let action: () -> Void
-    @State private var hovering = false
 
     var body: some View {
         Button(action: action) {
             Image(systemName: symbol)
-                .font(.system(size: 14, weight: .medium))
+                .font(.system(size: 16, weight: .medium))
                 .foregroundStyle(active ? FL.accent : FL.textPrimary)
-                .frame(width: size, height: size)
-                .contentShape(Rectangle())
+                .frame(width: FL.Metric.iconButton, height: FL.Metric.iconButton)
+                .contentShape(Circle())
         }
         .buttonStyle(.plain)
-        .background(active ? FL.surfaceSelected : (hovering ? FL.surfaceHover : FL.surface),
-                    in: RoundedRectangle(cornerRadius: FL.Radius.control, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: FL.Radius.control, style: .continuous)
-            .strokeBorder(active ? FL.accent.opacity(0.55) : FL.stroke, lineWidth: 1))
-        .onHover { hovering in withAnimation(FL.hoverAnimation) { self.hovering = hovering } }
+        .glassEffect(
+            active ? .regular.tint(FL.accent.opacity(0.28)).interactive()
+                   : .regular.interactive(),
+            in: Circle()
+        )
         .help(help)
     }
 }
 
-private struct ToggleChip: View {
-    let symbol: String
-    let label: String
-    @Binding var isOn: Bool
-    var body: some View {
-        Button {
-            isOn.toggle()
-        } label: {
-            HStack(spacing: FL.Space.xs) {
-                Image(systemName: symbol).font(.system(size: 12, weight: .medium))
-                Text(label).font(FL.Font.bodyMedium)
-            }
-            .foregroundStyle(isOn ? FL.accent : FL.textSecondary)
-            .padding(.horizontal, FL.Space.md)
-            .frame(height: FL.Metric.controlHeight)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .flControlBackground(selected: isOn)
-    }
-}
-
+/// 分段控件：玻璃胶囊轨道（或面板内次级面），选中白药丸滑动。
 private struct SegmentedControl: View {
     let options: [(String, String)]
     @Binding var selection: String
+    var onGlass = false
+    @Namespace private var pill
+
     var body: some View {
         HStack(spacing: 2) {
             ForEach(options, id: \.0) { value, label in
                 Button {
-                    selection = value
+                    withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+                        selection = value
+                    }
                 } label: {
                     Text(label)
                         .font(FL.Font.bodyMedium)
-                        .foregroundStyle(selection == value ? FL.textPrimary : FL.textSecondary)
-                        .padding(.horizontal, 10)
-                        .frame(minWidth: 40)
-                        .frame(height: 32)
-                        .background(selection == value ? FL.surfaceSelected : Color.clear,
-                                    in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .strokeBorder(selection == value ? FL.accent.opacity(0.60) : Color.clear, lineWidth: 1)
-                        )
-                        .shadow(color: selection == value ? .black.opacity(0.25) : .clear, radius: 4, y: 1)
-                        .contentShape(Rectangle())
+                        .foregroundStyle(selection == value ? Color.black.opacity(0.85) : FL.textSecondary)
+                        .padding(.horizontal, 12)
+                        .frame(minWidth: 44)
+                        .frame(height: 36)
+                        .background {
+                            if selection == value {
+                                Capsule()
+                                    .fill(Color.white.opacity(0.92))
+                                    .matchedGeometryEffect(id: "pill", in: pill)
+                            }
+                        }
+                        .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
             }
         }
-        .padding(3)
-        .background(Color.black.opacity(0.22), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(FL.hairline, lineWidth: 1))
+        .padding(4)
+        .modifier(SegmentedTrack(onGlass: onGlass))
+    }
+}
+
+private struct SegmentedTrack: ViewModifier {
+    let onGlass: Bool
+    func body(content: Content) -> some View {
+        if onGlass {
+            content.flGlassCapsule()
+        } else {
+            content.background(FL.surface, in: Capsule())
+        }
     }
 }
 
@@ -425,8 +395,8 @@ private struct NoticeBanner: View {
                 .lineLimit(2)
         }
         .padding(.horizontal, FL.Space.lg)
-        .padding(.vertical, FL.Space.sm)
-        .flFloating(cornerRadius: FL.Radius.capsule)
+        .padding(.vertical, 10)
+        .glassEffect(.regular.tint(FL.warn.opacity(0.18)), in: Capsule())
         .frame(maxWidth: 640)
     }
 }
@@ -446,7 +416,7 @@ private struct StatsCard: View {
                         tint: stats.dropped > 0 ? FL.warn : FL.textPrimary)
                 readout(value: String(format: "%.1f", stats.gpuMs), unit: "ms", label: "GPU", tint: FL.textPrimary)
             }
-            Divider().overlay(FL.stroke)
+            Divider().overlay(FL.hairline)
             Text("入 \(Int(stats.inFPS.rounded())) fps · 显示 \(Int(stats.displayHz.rounded()))Hz · 重复 \(stats.repeated) · 延迟 \(String(format: "%.1f", stats.presentLatencyMs))ms")
                 .font(FL.Font.caption.monospacedDigit())
                 .foregroundStyle(FL.textSecondary)
@@ -457,7 +427,7 @@ private struct StatsCard: View {
         }
         .padding(.horizontal, FL.Space.xl)
         .padding(.vertical, FL.Space.lg)
-        .flFloating()
+        .flGlassPanel(cornerRadius: FL.Radius.card)
     }
 
     private func readout(value: String, unit: String, label: String, tint: Color) -> some View {
@@ -487,8 +457,8 @@ private struct SourceSwitcher: View {
                 Text("\(model.sources.count) 个可用")
                     .font(FL.Font.caption).foregroundStyle(FL.textTertiary)
             }
-            .padding(.horizontal, FL.Space.lg)
-            .padding(.top, FL.Space.lg)
+            .padding(.horizontal, FL.Space.xl)
+            .padding(.top, FL.Space.xl)
             .padding(.bottom, FL.Space.md)
 
             if !model.hasCaptureCard {
@@ -504,8 +474,8 @@ private struct SourceSwitcher: View {
                     }
                 }
                 .padding(FL.Space.md)
-                .flControlBackground(cornerRadius: FL.Radius.card)
-                .padding(.horizontal, FL.Space.md)
+                .flInnerSurface()
+                .padding(.horizontal, FL.Space.lg)
                 .padding(.bottom, FL.Space.sm)
             }
 
@@ -527,13 +497,12 @@ private struct SourceSwitcher: View {
                         }
                     }
                 }
-                .padding(.horizontal, FL.Space.md)
-                .padding(.bottom, FL.Space.lg)
+                .padding(.horizontal, FL.Space.lg)
+                .padding(.bottom, FL.Space.xl)
             }
             .frame(maxHeight: 460)
         }
         .frame(width: FL.Metric.sourceWidth)
-        .background(Color(red: 0.07, green: 0.07, blue: 0.08))
         .preferredColorScheme(.dark)
     }
 }
@@ -548,11 +517,10 @@ private struct SourceRow: View {
         Button(action: action) {
             HStack(spacing: FL.Space.md) {
                 Image(systemName: item.kind.symbol)
-                    .font(.system(size: 14, weight: .medium))
+                    .font(.system(size: 15, weight: .medium))
                     .foregroundStyle(selected ? FL.accent : FL.textSecondary)
-                    .frame(width: 34, height: 34)
-                    .background(selected ? FL.accent.opacity(0.12) : FL.surface,
-                                in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .frame(width: 38, height: 38)
+                    .background(selected ? FL.accent.opacity(0.16) : FL.surface, in: Circle())
                 VStack(alignment: .leading, spacing: 1) {
                     Text(item.title)
                         .font(FL.Font.bodyMedium)
@@ -566,14 +534,14 @@ private struct SourceRow: View {
                 Spacer(minLength: FL.Space.sm)
                 if selected {
                     Image(systemName: "checkmark")
-                        .font(.system(size: 12, weight: .bold))
+                        .font(.system(size: 13, weight: .bold))
                         .foregroundStyle(FL.accent)
                 }
             }
             .padding(.horizontal, FL.Space.md)
-            .frame(height: 52)
-            .background(selected ? FL.surfaceSelected : (hovering ? FL.surfaceHover : Color.clear),
-                        in: RoundedRectangle(cornerRadius: FL.Radius.control, style: .continuous))
+            .frame(height: 56)
+            .background(selected ? FL.surfaceHover : (hovering ? FL.surface : Color.clear),
+                        in: RoundedRectangle(cornerRadius: FL.Radius.inner, style: .continuous))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -588,7 +556,7 @@ private struct InspectorPanel: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: FL.Space.lg) {
+            VStack(alignment: .leading, spacing: FL.Space.xl) {
                 HStack {
                     Text("控制").font(FL.Font.title).foregroundStyle(FL.textPrimary)
                     Spacer()
@@ -602,10 +570,12 @@ private struct InspectorPanel: View {
                                   ("x2", "2×"), ("x3", "3×"), ("x4", "4×")],
                         selection: $model.interpolationMode
                     )
-                    Text("自动选整数倍率；自适应把目标帧率填到刷新率（最高源 4×，60fps 源封顶 120fps），实际倍率与目标看顶栏；强制 2×/3×/4× 预算不足时自动降级不黑屏。")
+                    Text("自动选整数倍率；自适应把目标帧率填到刷新率（最高源 4×，60fps 源封顶 120fps），实际倍率与目标看左上；强制 2×/3×/4× 预算不足时自动降级不黑屏。")
                         .font(FL.Font.caption).foregroundStyle(FL.textTertiary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+
+                Divider().overlay(FL.hairline)
 
                 panelSection(title: "画质", symbol: "sparkles") {
                     FLToggleRow(label: "MetalFX 超分",
@@ -622,6 +592,8 @@ private struct InspectorPanel: View {
                     FLToggleRow(label: "读数卡", detail: "出帧 / p50 / 丢帧 / GPU 大字读数",
                                 isOn: $model.showHUD)
                 }
+
+                Divider().overlay(FL.hairline)
 
                 panelSection(title: "HDR 观感", symbol: "sun.max") {
                     FLToggleRow(label: "HDR→SDR 色调映射", isOn: $model.toneMapHDR)
@@ -641,6 +613,8 @@ private struct InspectorPanel: View {
                     }
                 }
 
+                Divider().overlay(FL.hairline)
+
                 panelSection(title: "录制", symbol: "record.circle") {
                     pickerRow(label: "编码", selection: $model.codec,
                               options: [("hevc", "HEVC"), ("proRes422HQ", "ProRes 422 HQ"), ("proRes422", "ProRes 422")])
@@ -653,9 +627,9 @@ private struct InspectorPanel: View {
                               systemImage: model.isRecording ? "stop.circle.fill" : "record.circle")
                             .font(FL.Font.headline)
                             .frame(maxWidth: .infinity)
-                            .frame(height: 38)
+                            .frame(height: 40)
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.glassProminent)
                     .tint(model.isRecording ? FL.danger : FL.accent)
                     Button {
                         model.onScreenshot?()
@@ -663,10 +637,12 @@ private struct InspectorPanel: View {
                         Label("截图（当前帧）", systemImage: "camera")
                             .font(FL.Font.bodyMedium)
                             .frame(maxWidth: .infinity)
-                            .frame(height: 34)
+                            .frame(height: 38)
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.glass)
                 }
+
+                Divider().overlay(FL.hairline)
 
                 panelSection(title: "音频", symbol: "speaker.wave.2") {
                     HStack {
@@ -679,6 +655,8 @@ private struct InspectorPanel: View {
                     }
                 }
 
+                Divider().overlay(FL.hairline)
+
                 panelSection(title: "诊断", symbol: "stethoscope") {
                     Button {
                         model.onSelfCheck?()
@@ -686,9 +664,9 @@ private struct InspectorPanel: View {
                         Label("运行能力自检", systemImage: "stethoscope")
                             .font(FL.Font.bodyMedium)
                             .frame(maxWidth: .infinity)
-                            .frame(height: 34)
+                            .frame(height: 38)
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.glass)
                     Text("首次约 40 秒，之后走缓存。")
                         .font(FL.Font.caption).foregroundStyle(FL.textTertiary)
                 }
@@ -696,8 +674,8 @@ private struct InspectorPanel: View {
             .padding(FL.Space.xl)
         }
         .frame(width: FL.Metric.panelWidth)
-        .frame(maxHeight: 720)
-        .flFloating()
+        .frame(maxHeight: 760)
+        .flGlassPanel()
     }
 
     private func panelSection<Content: View>(title: String, symbol: String,
@@ -706,8 +684,6 @@ private struct InspectorPanel: View {
             FLSectionHeader(title: title, symbol: symbol)
             content()
         }
-        .padding(FL.Space.lg)
-        .flSectionCard()
     }
 
     private func presetButton(_ name: String, _ detail: String, action: @escaping () -> Void) -> some View {
@@ -717,11 +693,11 @@ private struct InspectorPanel: View {
                 Text(detail).font(FL.Font.caption.monospacedDigit()).foregroundStyle(FL.textTertiary)
             }
             .frame(maxWidth: .infinity)
-            .padding(.vertical, FL.Space.sm)
-            .contentShape(Rectangle())
+            .padding(.vertical, 10)
+            .contentShape(RoundedRectangle(cornerRadius: FL.Radius.inner, style: .continuous))
         }
         .buttonStyle(.plain)
-        .flControlBackground()
+        .flInnerSurface()
     }
 
     private func pickerRow(label: String, selection: Binding<String>,
