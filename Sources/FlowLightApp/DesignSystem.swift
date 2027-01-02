@@ -1,104 +1,94 @@
 import SwiftUI
 
-/// FlowLight 设计系统 —— Liquid Glass（macOS 26）· 简洁大气，控件整体小一档，见 docs/UI-DESIGN.md。
-/// 原则：画面最大，控件是悬浮在画面上的玻璃胶囊；能藏就藏，大字少字，大圆角多留白。
-/// 材质一律用系统 Liquid Glass（glassEffect / GlassEffectContainer），不自绘毛玻璃。
+/// FlowLight 设计系统 —— 按 docs/UI-DESIGN.md（hig42-design / Apple HIG，macOS 26）。
+/// 一条底部居中玻璃控制条；玻璃只在功能层且同组一个 GlassEffectContainer；
+/// 字号用 macOS 文本样式（正文 13 / 说明 11 / 最小 10），颜色语义化、accent 克制。
 enum FL {
-    // MARK: 颜色（克制：白为主，青只点选中，红只录制）
-    static let accent = Color(red: 0.35, green: 0.82, blue: 0.98)          // 流光青
-    static let danger = Color(red: 1.0, green: 0.27, blue: 0.23)           // #FF453A
-    static let warn = Color(red: 1.0, green: 0.84, blue: 0.04)             // #FFD60A
+    // MARK: 颜色（白为主；红只给录制这一个 prominent 动作；选中白药丸黑字）
+    static let danger = Color(red: 1.0, green: 0.27, blue: 0.23)   // 系统红（深色）
+    static let warn = Color(red: 1.0, green: 0.62, blue: 0.04)     // 系统橙，配图标+文字
     static let textPrimary = Color.white.opacity(0.96)
-    static let textSecondary = Color.white.opacity(0.64)
-    static let textTertiary = Color.white.opacity(0.40)
-    static let surface = Color.white.opacity(0.08)       // 玻璃之上的次级面（面板内控件）
+    static let textSecondary = Color.white.opacity(0.68)
+    static let textTertiary = Color.white.opacity(0.46)
+    static let selectedFill = Color.white.opacity(0.94)
+    static let selectedText = Color.black.opacity(0.86)
+    static let surface = Color.white.opacity(0.08)       // popover 内次级面（非玻璃）
     static let surfaceHover = Color.white.opacity(0.13)
-    static let hairline = Color.white.opacity(0.10)
+    static let hairline = Color.white.opacity(0.12)
 
-    // MARK: 间距（留白放大）
+    // MARK: 间距
     enum Space {
-        static let xs: CGFloat = 3
-        static let sm: CGFloat = 6
-        static let md: CGFloat = 10
-        static let lg: CGFloat = 12
-        static let xl: CGFloat = 18
-        static let xxl: CGFloat = 24
+        static let xs: CGFloat = 4
+        static let sm: CGFloat = 8
+        static let md: CGFloat = 12
+        static let lg: CGFloat = 16
+        static let xl: CGFloat = 20
     }
 
-    // MARK: 圆角（大圆角；胶囊用 Capsule 形状）
+    // MARK: 圆角（同心：内 = 外 − 内边距；bar 全胶囊）
     enum Radius {
-        static let panel: CGFloat = 22
         static let card: CGFloat = 18
-        static let inner: CGFloat = 12
+        static let inner: CGFloat = 10
     }
 
-    // MARK: 字体（大字少字；数值等宽防跳动）
+    // MARK: 字体（macOS 文本样式数值；数值等宽防跳动）
     enum Font {
-        static let readout = SwiftUI.Font.system(size: 27, weight: .semibold, design: .rounded).monospacedDigit()
-        static let readoutUnit = SwiftUI.Font.system(size: 10.5, weight: .medium)
-        static let fps = SwiftUI.Font.system(size: 17, weight: .semibold, design: .rounded).monospacedDigit()
-        static let title = SwiftUI.Font.system(size: 16, weight: .semibold)
-        static let headline = SwiftUI.Font.system(size: 12, weight: .semibold)
-        static let body = SwiftUI.Font.system(size: 12, weight: .regular)
-        static let bodyMedium = SwiftUI.Font.system(size: 12, weight: .medium)
-        static let caption = SwiftUI.Font.system(size: 10.5, weight: .regular)
-        static let captionMedium = SwiftUI.Font.system(size: 10.5, weight: .medium)
-        static let micro = SwiftUI.Font.system(size: 9.5, weight: .semibold)
+        static let title = SwiftUI.Font.headline                    // Bold 13
+        static let body = SwiftUI.Font.body                         // 13
+        static let bodyMedium = SwiftUI.Font.system(.body, weight: .medium)
+        static let caption = SwiftUI.Font.caption                   // 11
+        static let captionMedium = SwiftUI.Font.system(.caption, weight: .medium)
+        static let fps = SwiftUI.Font.system(.title3, design: .rounded, weight: .semibold).monospacedDigit()
+        static let readout = SwiftUI.Font.system(.title2, design: .rounded, weight: .semibold).monospacedDigit()
     }
 
-    // MARK: 动效（玻璃的弹性）
-    static let chromeAnimation = Animation.spring(response: 0.42, dampingFraction: 0.86)
+    // MARK: 动效（.smooth 弹簧；Reduce Motion 时调用方降为淡入淡出）
+    static let chromeAnimation = Animation.spring(response: 0.4, dampingFraction: 0.9)
     static let hoverAnimation = Animation.easeOut(duration: 0.12)
 
     enum Metric {
-        static let controlHeight: CGFloat = 36
-        static let iconButton: CGFloat = 36
-        static let panelWidth: CGFloat = 308
-        static let sourceWidth: CGFloat = 344
-        static let edge: CGFloat = 20        // chrome 离窗口边的留白
+        static let barHeight: CGFloat = 52
+        static let controlHeight: CGFloat = 40   // large 档，命中区 > HIG 最小 28
+        static let iconButton: CGFloat = 40
+        static let edge: CGFloat = 20            // bar 距窗口底边
+        static let panelWidth: CGFloat = 320
+        static let sourceWidth: CGFloat = 340
+        static let statsWidth: CGFloat = 272
     }
     /// 鼠标静止多久隐藏 chrome（秒）
     static let chromeIdleSeconds: Double = 2.8
 }
 
-// MARK: - Liquid Glass 材质
+// MARK: - Liquid Glass 材质（只用在功能层）
 
 extension View {
-    /// 大浮层玻璃（面板 / 读数卡）：regular 玻璃 + 轻微压暗 tint，亮画面上也读得清。
-    func flGlassPanel(cornerRadius: CGFloat = FL.Radius.panel) -> some View {
+    /// 底部控制条本体：一片玻璃包住全部控件，控件本身不再加玻璃。
+    func flGlassBar() -> some View {
+        self.glassEffect(.regular.tint(.black.opacity(0.16)).interactive(), in: Capsule())
+    }
+
+    /// 读数卡 / 提示胶囊：功能层浮层玻璃（非内容卡片）。
+    func flGlassCard(cornerRadius: CGFloat = FL.Radius.card) -> some View {
         self.glassEffect(
             .regular.tint(.black.opacity(0.16)),
             in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         )
     }
 
-    /// 悬浮胶囊玻璃（底部控制组 / 提示条）：可交互，按压有玻璃形变反馈。
-    func flGlassCapsule() -> some View {
-        self.glassEffect(.regular.interactive(), in: Capsule())
-    }
-
-    /// 玻璃之上的次级控件面（面板内按钮等，避免玻璃叠玻璃）。
+    /// popover 内次级面（系统材质之上，不叠玻璃）。
     func flInnerSurface(cornerRadius: CGFloat = FL.Radius.inner) -> some View {
         self.background(FL.surface, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
     }
 }
 
-/// 分节标题：小号字距 + 图标，克制。
+/// 分节标题：caption semibold + 字距，克制，无图标堆砌。
 struct FLSectionHeader: View {
     let title: String
-    let symbol: String
     var body: some View {
-        HStack(spacing: FL.Space.sm) {
-            Image(systemName: symbol)
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(FL.textSecondary)
-                .frame(width: 14)
-            Text(title)
-                .font(FL.Font.micro)
-                .foregroundStyle(FL.textSecondary)
-                .kerning(1.2)
-            Spacer()
-        }
+        Text(title)
+            .font(.system(.caption, weight: .semibold))
+            .foregroundStyle(FL.textSecondary)
+            .kerning(0.8)
     }
 }
 
@@ -111,7 +101,7 @@ struct FLSliderRow: View {
     let valueText: String
 
     var body: some View {
-        VStack(alignment: .leading, spacing: FL.Space.sm) {
+        VStack(alignment: .leading, spacing: FL.Space.xs) {
             HStack {
                 Text(label).font(FL.Font.body).foregroundStyle(FL.textPrimary)
                 Spacer()
@@ -145,6 +135,8 @@ struct FLToggleRow: View {
                 .labelsHidden()
                 .toggleStyle(.switch)
                 .controlSize(.small)
+                .accessibilityLabel(label)
         }
+        .frame(minHeight: 28)
     }
 }
