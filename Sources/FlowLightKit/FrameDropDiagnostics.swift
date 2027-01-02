@@ -5,7 +5,9 @@ import Foundation
 /// 以后排查直接读这个文件（permission.log 只留权限相关）。
 /// 带大小轮转（5MB → diagnostics.log.1，只留一份），写失败静默不影响管线。
 public enum PersistentDiagnosticsLog {
-    private static let lock = NSLock()
+    /// 异步串行写：调用方在主线程看门狗 tick，同步文件 IO + 轮转检查
+    /// 会堵呈现，改后台队列（顺序仍由串行队列保证）。
+    private static let queue = DispatchQueue(label: "flowlight.diag.log", qos: .utility)
     private static let maxBytes: UInt64 = 5 * 1024 * 1024
 
     public static var logURL: URL {
@@ -17,8 +19,7 @@ public enum PersistentDiagnosticsLog {
         let fmt = DateFormatter()
         fmt.dateFormat = "yyyy-MM-dd HH:mm:ss"
         let line = "[\(fmt.string(from: Date())) pid=\(ProcessInfo.processInfo.processIdentifier)] \(message)\n"
-        lock.lock()
-        defer { lock.unlock() }
+        queue.async {
         let url = logURL
         let fm = FileManager.default
         try? fm.createDirectory(at: url.deletingLastPathComponent(),
@@ -37,6 +38,7 @@ public enum PersistentDiagnosticsLog {
             try? fh.close()
         } else {
             try? data.write(to: url)
+        }
         }
     }
 }

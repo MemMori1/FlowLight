@@ -774,7 +774,7 @@ final class PipelineCoordinator {
                 s.duplicates, s.sceneCuts, s.interpP50Ms, s.interpP99Ms,
                 degradeLevel, planLabel))
             PersistentDiagnosticsLog.log(String(
-                format: "stats in=%.1f out=%.1f target=%.1f dropped=%llu(+%llu trim=%llu head=%llu fail=%llu) filled=%llu extraMs=%.1f skipped=%llu stale=%llu expired=%llu dup=%llu cut=%llu p50=%.1f p99=%.1f degrade=%d fullscreen=%@ src=%@ mode=%@ plan=%@",
+                format: "stats in=%.1f out=%.1f target=%.1f dropped=%llu(+%llu trim=%llu head=%llu fail=%llu) filled=%llu extraMs=%.1f skipped=%llu stale=%llu expired=%llu dup=%llu cut=%llu rawCut=%llu gap=%llu madEMA=%.1f p50=%.1f p99=%.1f degrade=%d fullscreen=%@ src=%@ mode=%@ plan=%@",
                 Double(unique - lastLogUnique) / dt,
                 Double(s.presented - lastLogPresented) / dt,
                 currentPlanTargetFPS,
@@ -782,7 +782,7 @@ final class PipelineCoordinator {
                 s.droppedTrim, s.droppedHead, s.droppedFailure,
                 s.filledLate, s.adaptiveExtraDelayMs,
                 s.skippedBacklog, s.staleSkipped, s.expiredRequests,
-                s.duplicates, s.sceneCuts, s.interpP50Ms, s.interpP99Ms,
+                s.duplicates, s.sceneCuts, s.rawSceneCuts, s.gapInterpolated, s.madEMA, s.interpP50Ms, s.interpP99Ms,
                 degradeLevel, fullscreenForDiagnostics ? "yes" : "no",
                 sourceLabel, modeLabel, planLabel))
             lastLogPresented = s.presented

@@ -24,6 +24,20 @@ public enum FrameAnalysis {
     /// 局部变化阈值：网格点差超过它视为有运动（噪声块平均后 max 约 1–2，远低于此）。
     public static let duplicateMaxDiffThreshold: Double = 6.0
     public static let sceneCutThreshold: Double = 18.0
+    /// 有效切镜判定（2027-01-02 偶尔卡顿修复）：固定 MAD>18 在大画幅电影
+    /// 快速运镜/动作场面误判率极高——diagnostics.log 实测 Infuse 源 cut
+    /// 2–5 次/秒，每次误判都冻结一对插帧槽（填上一帧）再跳到当前帧，
+    /// 正是「偶尔卡顿」的观感。改自适应：阈值随近期 MAD EMA 抬高
+    /// （动作场面 EMA 高、阈值封顶 36，真切镜校准 MAD 52 仍检出）；
+    /// 缺帧间隙（gapRatio>1.6）运动累积 MAD 天然变大，不判切镜
+    /// （跨隙插帧平滑好过冻结+跳变），除非 MAD 大到必是真切镜。
+    public static func effectiveSceneCut(mad: Double, recentMadEMA: Double?,
+                                         gapRatio: Double) -> Bool {
+        guard mad > sceneCutThreshold else { return false }
+        if gapRatio > 1.6, mad <= 36 { return false }
+        let adaptive = min(36.0, max(sceneCutThreshold, (recentMadEMA ?? 0) * 2.5))
+        return mad > adaptive
+    }
     /// 每个网格点取 block×block 小块的平均亮度（压噪声，P1-4 校准）。
     public static let blockSize: Int = 4
 

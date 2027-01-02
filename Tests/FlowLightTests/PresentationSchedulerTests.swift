@@ -8,6 +8,7 @@ private final class FakeBackend: InterpolationBackend {
     var displayName: String { "Fake" }
     var submitCount = 0
     var lastPreviousID: UInt64 = 0
+    var lastPhases: [Float] = []
     var holdCompletion = false
     private var pending: [(InterpolationRequest, (Result<InterpolationResult, FLError>) -> Void)] = []
 
@@ -22,6 +23,7 @@ private final class FakeBackend: InterpolationBackend {
                 completion: @escaping (Result<InterpolationResult, FLError>) -> Void) {
         submitCount += 1
         lastPreviousID = request.previous.id
+        lastPhases = request.phases
         if holdCompletion { pending.append((request, completion)); return }
         finish(request, completion)
     }
@@ -378,5 +380,48 @@ extension PresentationSchedulerTests {
                                                luma: UInt8(30 + (i % 8) * 10)))
         }
         XCTAssertLessThan(sched.snapshot().adaptiveExtraDelayMs, raised)
+    }
+}
+
+
+extension PresentationSchedulerTests {
+    // 2027-01-02 偶尔卡顿：固定 MAD>18 在动作场面误判切镜 2–5 次/秒，
+    // 每次冻结一对插帧。自适应阈值应救回，静场真切镜仍检出。
+    func testEffectiveSceneCutAdaptive() {
+        // 静场（EMA 低）真切镜 MAD 52 → 判切镜
+        XCTAssertTrue(FrameAnalysis.effectiveSceneCut(mad: 52, recentMadEMA: 2, gapRatio: 1))
+        // 动作场面（EMA 12）运镜 MAD 22 → 不判（旧固定阈值会误判冻结）
+        XCTAssertFalse(FrameAnalysis.effectiveSceneCut(mad: 22, recentMadEMA: 12, gapRatio: 1))
+        // 动作场面真切镜 MAD 52 → 仍判（封顶 36）
+        XCTAssertTrue(FrameAnalysis.effectiveSceneCut(mad: 52, recentMadEMA: 12, gapRatio: 1))
+        // 缺帧间隙运动累积 MAD 25 → 不判，跨隙插帧
+        XCTAssertFalse(FrameAnalysis.effectiveSceneCut(mad: 25, recentMadEMA: 3, gapRatio: 2))
+        // 缺帧 + MAD 60 → 必是真切镜
+        XCTAssertTrue(FrameAnalysis.effectiveSceneCut(mad: 60, recentMadEMA: 3, gapRatio: 2))
+        // 低于固定阈值永不判
+        XCTAssertFalse(FrameAnalysis.effectiveSceneCut(mad: 10, recentMadEMA: 1, gapRatio: 1))
+    }
+
+    // 缺一帧（间隔 2 个源间隔）3× 时跨隙生成 5 个相位平滑过渡，
+    // 而不是冻结等下一对再跳变。
+    func testGapPairInterpolatesAcrossGap() {
+        // 24fps 源 3×（forced 3x 的 plan 构造：integerOnly 会选 4/2，
+        // 直接用 adaptive 24@72? 这里手工构造 RatePlan）
+        let plan = RatePlan(sourceFPS: 24, displayHz: 160, targetFPS: 72,
+                            ratio: 3, integerMultiplier: 3, judderFree: false, note: nil)
+        let backend = FakeBackend()
+        let sched = PresentationScheduler(plan: plan, backend: backend)
+        sched.submit(FakeBackend.makeFrame(id: 1, hostSeconds: 0, luma: 40))
+        _ = sched.nextFrame(forTarget: 0)
+        // 正常一对：2 个相位
+        sched.submit(FakeBackend.makeFrame(id: 2, hostSeconds: 1.0 / 24.0, luma: 48))
+        XCTAssertEqual(backend.lastPhases.count, 2)
+        // 缺一帧：间隔 2/24，跨隙 5 个相位（1/6…5/6）
+        sched.submit(FakeBackend.makeFrame(id: 3, hostSeconds: 3.0 / 24.0, luma: 56))
+        XCTAssertEqual(backend.lastPhases.count, 5)
+        XCTAssertEqual(backend.lastPhases.first ?? 0, Float(1.0 / 6.0), accuracy: 0.001)
+        XCTAssertEqual(backend.lastPhases.last ?? 0, Float(5.0 / 6.0), accuracy: 0.001)
+        XCTAssertEqual(sched.snapshot().gapInterpolated, 1)
+        XCTAssertEqual(sched.snapshot().sceneCuts, 0)
     }
 }

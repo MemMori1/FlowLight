@@ -45,7 +45,9 @@ public enum WindowSourceFilter {
 /// 以及 TCC 是否因旧条目 csreq 与当前签名不匹配而 denied（系统日志
 /// "Failed to match existing code requirement" 即此因，需 tccutil reset 后重新授权）。
 public enum ScreenPermissionDiagnostics {
-    private static let lock = NSLock()
+    /// 异步串行写：本 log 在采集队列（帧状态每 5 秒）与主线程都会被调用，
+    /// 同步文件 IO 会直接堵住帧交付/呈现，是周期卡顿来源之一。
+    private static let queue = DispatchQueue(label: "flowlight.perm.log", qos: .utility)
     public static var logURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Logs/FlowLight/permission.log")
@@ -55,8 +57,7 @@ public enum ScreenPermissionDiagnostics {
         fmt.dateFormat = "yyyy-MM-dd HH:mm:ss"
         let line = "[\(fmt.string(from: Date())) pid=\(ProcessInfo.processInfo.processIdentifier)] \(message)\n"
         NSLog("FlowLightPerm: %@", message)
-        lock.lock()
-        defer { lock.unlock() }
+        queue.async {
         let url = logURL
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
                                                  withIntermediateDirectories: true)
@@ -69,6 +70,7 @@ public enum ScreenPermissionDiagnostics {
             } else {
                 try? data.write(to: url)
             }
+        }
         }
     }
 }

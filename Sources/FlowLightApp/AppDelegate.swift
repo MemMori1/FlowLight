@@ -767,11 +767,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - 定时刷新 HUD
 
     private func tick() {
-        let text = coordinator.hudText(presented: preview.presentedCount(), metalFX: preview.metalFXCount(),
-                                       gpuMs: preview.gpuMs(), presentP50: preview.presentLatencyP50())
-        // 全屏且控制条隐藏：停发 HUD/stats（没人看），免 SwiftUI 重合成抢 GPU；
-        // 控制条唤醒后下一 tick（0.5 秒内）自动补上最新读数。
-        if !(model.isFullscreen && !model.chromeVisible) {
+        // 全屏且控制条隐藏（沉浸观看）：停 HUD 计算/stats/周期窗口刷新/日志，
+        // 没人看还抢主线程与 GPU、触发 SwiftUI 重合成，是周期卡顿来源之一；
+        // 控制条唤醒后下一 tick（0.5 秒内）自动补上最新读数，窗口列表回前台刷新。
+        let immersive = model.isFullscreen && !model.chromeVisible
+        let text = immersive ? "" : coordinator.hudText(
+            presented: preview.presentedCount(), metalFX: preview.metalFXCount(),
+            gpuMs: preview.gpuMs(), presentP50: preview.presentLatencyP50())
+        if !immersive {
             model.hudText = text
             model.stats = coordinator.statsSnapshot(presented: preview.presentedCount(), metalFX: preview.metalFXCount(),
                                                     gpuMs: preview.gpuMs(), presentP50: preview.presentLatencyP50())
@@ -790,11 +793,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if ticks % 2 == 0 { coordinator.watchdogTick() }   // FR-06 每秒一次
         // 窗口列表刷新：已授权每 20 秒（新开的软件窗口自动出现）；未授权每 2 秒，授权后自动出现
         if windowPermission {
-            if ticks % 40 == 0 { refreshWindows() }
+            if ticks % 40 == 0, !immersive { refreshWindows() }
         } else if ticks % 4 == 0 {
             refreshWindows()
         }
-        if ticks % 4 == 0 {
+        if ticks % 4 == 0, !immersive {
             NSLog("FlowLight: %@", text.replacingOccurrences(of: "\n", with: " | "))
         }
     }

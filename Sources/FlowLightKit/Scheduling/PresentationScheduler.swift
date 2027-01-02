@@ -27,7 +27,14 @@ public final class PresentationScheduler {
         public var skippedBacklog: UInt64 = 0
         public var repeated: UInt64 = 0
         public var duplicates: UInt64 = 0
+        /// 有效切镜（真冻结插帧的次数）；rawSceneCuts 为固定阈值原始命中，
+        /// 两者差 = 自适应阈值救回的误判（见 FrameAnalysis.effectiveSceneCut）。
         public var sceneCuts: UInt64 = 0
+        public var rawSceneCuts: UInt64 = 0
+        /// 缺帧间隙跨隙插帧的源帧对数（见 submit gapSteps）。
+        public var gapInterpolated: UInt64 = 0
+        /// 近期唯一帧 MAD 的 EMA（切镜自适应阈值依据，诊断用）。
+        public var madEMA: Double = 0
         public var interpP50Ms: Double = 0
         public var interpP99Ms: Double = 0
         public var queued: Int = 0
@@ -96,6 +103,7 @@ public final class PresentationScheduler {
     /// 采集时间戳自带这种不均；相位槽按真实时间戳切分就把不均带进输出。
     /// 改为唯一帧落在理想网格上（间隔 = 实测唯一帧间隔 EMA），相位均匀切分；
     /// 网格与真实时间漂移 >0.75 间隔（源丢帧/暂停/seek）时重新锚定。
+    private var madEMA: Double?
     private var rateEstimator = SourceRateEstimator()
     private var lastUniqueFrame: FramePacket?
     private var lastUniqueTime: Double?
@@ -139,6 +147,7 @@ public final class PresentationScheduler {
         gridTime = nil
         intervalEMA = nil
         rateEstimator.reset()
+        madEMA = nil
         lastPresented = nil
         lastPresentedPTS = nil
         stats = Stats()
@@ -183,7 +192,26 @@ public final class PresentationScheduler {
                 lock.unlock()
                 return
             }
-            if analysis.isSceneCut { stats.sceneCuts += 1 }
+            // 有效切镜：自适应阈值 + 缺帧间隙豁免（固定阈值误判 2–5 次/秒，
+            // 每次冻结一对插帧 = 偶尔卡顿，见 FrameAnalysis.effectiveSceneCut）。
+            let planInterval0 = plan.sourceFPS > 0 ? 1.0 / plan.sourceFPS : 1.0 / 30.0
+            let dtUnique = lastUniqueTime.map { t - $0 } ?? planInterval0
+            let gapRatio = dtUnique / planInterval0
+            if analysis.isSceneCut { stats.rawSceneCuts += 1 }
+            let effectiveCut = FrameAnalysis.effectiveSceneCut(
+                mad: analysis.mad, recentMadEMA: madEMA, gapRatio: gapRatio)
+            if effectiveCut { stats.sceneCuts += 1 }
+            if !analysis.isSceneCut {
+                madEMA = madEMA.map { $0 * 0.95 + analysis.mad * 0.05 } ?? analysis.mad
+            }
+            // 缺帧间隙步数：唯一帧间隔 ≈2–3 个源间隔 = 中间丢了 1–2 帧
+            // （入帧塌陷实测 in 24→12）。整数倍率 ≥3 时跨隙生成整段相位
+            // 平滑过渡，代替冻结等下一对再跳变；2×/RIFE 相位受限不做。
+            let gapSteps: Int = {
+                guard gapRatio > 1.6, gapRatio < 3.6, !effectiveCut,
+                      let m = plan.integerMultiplier, m >= 3 else { return 1 }
+                return min(m >= 4 ? 2 : 3, max(2, Int(gapRatio.rounded())))
+            }()
 
             // 理想网格推进：间隔取实测唯一帧间隔 EMA（重规划前 plan 可能还是名义 30，
             // EMA 先把节拍拉回真实 41.7ms；重规划后与 plan 一致）。
@@ -201,7 +229,12 @@ public final class PresentationScheduler {
             } ?? intervalEMA ?? planInterval
             var gridPrev = gridTime ?? t - interval
             var gridNext = gridPrev + interval
-            if abs(t - gridNext) > interval * 0.75 {
+            if gapSteps >= 2 {
+                // 跨隙：网格从上一唯一帧的网格点连续推进 gapSteps 个间隔，
+                // 相位槽铺满整个间隙（见下方 phases/span），不重新锚定跳变。
+                gridPrev = gridTime ?? (t - Double(gapSteps) * interval)
+                gridNext = gridPrev + Double(gapSteps) * interval
+            } else if abs(t - gridNext) > interval * 0.75 {
                 // 源丢帧 / 暂停 / seek：重新锚定到真实时间，不追赶旧网格。
                 gridNext = t
                 gridPrev = t - interval
@@ -226,14 +259,19 @@ public final class PresentationScheduler {
             // 相位每对唯一源帧都推进（有理倍率节拍不因切镜漂移）。
             // ratio<2 时有些对 k=0（无插帧槽，如 1.6×），也必须推进，
             // 否则 pairIndex 卡在第一对、永远不插帧。
-            let phases = plan.isPassthrough ? [] : plan.phases(forPair: pairIndex)
+            var phases = plan.isPassthrough ? [] : plan.phases(forPair: pairIndex)
+            let slotSpan = Double(gapSteps) * interval
+            if gapSteps >= 2, let m = plan.integerMultiplier, m >= 3 {
+                let total = gapSteps * m
+                phases = (1..<total).map { Float($0) / Float(total) }
+            }
             if !plan.isPassthrough { pairIndex += 1 }
             expirePendingLocked(now: t)
             let backlog = !pendingRequests.isEmpty
-            if backlog, !analysis.isSceneCut, !phases.isEmpty {
+            if backlog, !effectiveCut, !phases.isEmpty {
                 stats.skippedBacklog += 1
             }
-            let wantInterp = !analysis.isSceneCut && !phases.isEmpty && !backlog
+            let wantInterp = !effectiveCut && !phases.isEmpty && !backlog
 
             var queuedInterp = false
             if wantInterp {
@@ -242,7 +280,7 @@ public final class PresentationScheduler {
                     let rid = nextRequestID
                     nextRequestID += 1
                     for phase in phases {
-                        let pts = gridPrev + Double(phase) * interval + delay + adaptiveExtraDelay
+                        let pts = gridPrev + Double(phase) * slotSpan + delay + adaptiveExtraDelay
                         queue.append(Slot(outputPTS: pts, isInterpolated: true, requestID: rid,
                                           frame: nil, fillFrame: prevUnique))
                     }
@@ -251,6 +289,7 @@ public final class PresentationScheduler {
                     pending = (request, rid)
                     pendingRequests[rid] = t
                     queuedInterp = true
+                    if gapSteps >= 2 { stats.gapInterpolated += 1 }
                 }
             }
             if !queuedInterp {
@@ -258,7 +297,7 @@ public final class PresentationScheduler {
                 // 填上一唯一帧保持输出节拍，否则呈现侧只能重复 tick，
                 // 出帧掉到源帧率附近（2027-01-01 HDR 图案实测出 37fps）。
                 for phase in phases {
-                    let pts = gridPrev + Double(phase) * interval + delay + adaptiveExtraDelay
+                    let pts = gridPrev + Double(phase) * slotSpan + delay + adaptiveExtraDelay
                     queue.append(Slot(outputPTS: pts, isInterpolated: false, requestID: 0, frame: prevUnique))
                 }
             }
@@ -441,6 +480,7 @@ public final class PresentationScheduler {
         var s = stats
         s.queued = queue.count
         s.adaptiveExtraDelayMs = adaptiveExtraDelay * 1000
+        s.madEMA = madEMA ?? 0
         let sorted = interpSamples.sorted()
         if !sorted.isEmpty {
             s.interpP50Ms = sorted[sorted.count / 2]
