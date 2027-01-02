@@ -211,15 +211,16 @@ struct RootView: View {
                 ZStack {
                     Circle()
                         .fill(model.isRecording ? FL.danger : FL.danger.opacity(0.9))
-                        .frame(width: FL.Metric.controlHeight, height: FL.Metric.controlHeight)
+                        .frame(width: FL.Metric.recordDisc, height: FL.Metric.recordDisc)
                     if model.isRecording {
                         RoundedRectangle(cornerRadius: 3, style: .continuous)
                             .fill(Color.white)
-                            .frame(width: 12, height: 12)
+                            .frame(width: FL.Metric.recordStop, height: FL.Metric.recordStop)
                     } else {
-                        Circle().fill(Color.white).frame(width: 14, height: 14)
+                        Circle().fill(Color.white).frame(width: FL.Metric.recordGlyph, height: FL.Metric.recordGlyph)
                     }
                 }
+                .frame(width: FL.Metric.controlHeight, height: FL.Metric.controlHeight)
                 if model.isRecording {
                     Text("REC")
                         .font(.system(.caption, weight: .bold).monospacedDigit())
@@ -251,7 +252,7 @@ struct RootView: View {
 
 // MARK: - 小组件
 
-/// 分段控件：无自有轨道玻璃（已在 bar 玻璃内），选中白药丸滑动。
+/// 分段控件：苹果音乐式——实色灰轨道 + 内缩实色白药丸（轻阴影），不用玻璃、不用半透。
 private struct SegmentedControl: View {
     let options: [(String, String)]
     @Binding var selection: String
@@ -268,7 +269,9 @@ private struct SegmentedControl: View {
                     }
                 } label: {
                     Text(label)
-                        .font(FL.Font.bodyMedium)
+                        .font(selection == value
+                              ? .system(.body, weight: .semibold)
+                              : FL.Font.bodyMedium)
                         .foregroundStyle(selection == value ? FL.selectedText : FL.textSecondary)
                         .padding(.horizontal, FL.Space.sm)
                         .frame(minWidth: 44)
@@ -277,6 +280,8 @@ private struct SegmentedControl: View {
                             if selection == value {
                                 Capsule()
                                     .fill(FL.selectedFill)
+                                    .frame(height: FL.Metric.segmentedPillHeight)
+                                    .shadow(color: .black.opacity(0.18), radius: 4, y: 1)
                                     .matchedGeometryEffect(id: "pill", in: pill)
                             }
                         }
@@ -287,6 +292,8 @@ private struct SegmentedControl: View {
                 .accessibilityAddTraits(selection == value ? .isSelected : [])
             }
         }
+        .padding(.horizontal, 3)
+        .background(FL.segmentedTrack, in: Capsule())
     }
 }
 

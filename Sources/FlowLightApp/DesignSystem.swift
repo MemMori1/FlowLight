@@ -10,7 +10,8 @@ enum FL {
     static let textPrimary = Color.white.opacity(0.96)
     static let textSecondary = Color.white.opacity(0.68)
     static let textTertiary = Color.white.opacity(0.46)
-    static let selectedFill = Color.white.opacity(0.94)
+    static let selectedFill = Color.white  // 苹果音乐式实色药丸，不透、不玻璃
+    static let segmentedTrack = Color.white.opacity(0.14)  // 实色灰轨道（非玻璃）
     static let selectedText = Color.black.opacity(0.86)
     static let surface = Color.white.opacity(0.08)       // popover 内次级面（非玻璃）
     static let surfaceHover = Color.white.opacity(0.13)
@@ -50,6 +51,10 @@ enum FL {
         static let barHeight: CGFloat = 52
         static let controlHeight: CGFloat = 40   // large 档，命中区 > HIG 最小 28
         static let iconButton: CGFloat = 40
+        static let recordDisc: CGFloat = 28   // 录制红盘视觉尺寸（命中区仍 40）
+        static let recordGlyph: CGFloat = 10  // 红盘内白点
+        static let recordStop: CGFloat = 9    // 录制中停止方块
+        static let segmentedPillHeight: CGFloat = 34  // 轨道内实色药丸（内缩）
         static let edge: CGFloat = 20            // bar 距窗口底边
         static let panelWidth: CGFloat = 320
         static let sourceWidth: CGFloat = 340
