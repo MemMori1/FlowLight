@@ -16,6 +16,10 @@ enum FL {
     static let surfaceSelected = Color.white.opacity(0.14)
     static let stroke = Color.white.opacity(0.10)
     static let strokeStrong = Color.white.opacity(0.18)
+    static let hairline = Color.white.opacity(0.07)
+    static let surfaceRaised = Color.white.opacity(0.09)
+    static let panelTint = Color.black.opacity(0.28)   // 压暗毛玻璃，亮画面上也读得清
+    static let innerHighlight = Color.white.opacity(0.14)
 
     // MARK: 间距（4pt 基线）
     enum Space {
@@ -30,17 +34,19 @@ enum FL {
 
     // MARK: 圆角
     enum Radius {
-        static let control: CGFloat = 8
-        static let card: CGFloat = 12
-        static let panel: CGFloat = 16
+        static let control: CGFloat = 9
+        static let card: CGFloat = 14
+        static let panel: CGFloat = 18
+        static let bar: CGFloat = 22
         static let capsule: CGFloat = 999
     }
 
     // MARK: 字体（数值一律等宽数字防跳动）
     enum Font {
-        static let readout = SwiftUI.Font.system(size: 28, weight: .semibold).monospacedDigit()
+        static let readout = SwiftUI.Font.system(size: 30, weight: .semibold).monospacedDigit()
         static let readoutUnit = SwiftUI.Font.system(size: 11, weight: .medium)
-        static let title = SwiftUI.Font.system(size: 15, weight: .semibold)
+        static let title = SwiftUI.Font.system(size: 16, weight: .semibold)
+        static let brand = SwiftUI.Font.system(size: 15, weight: .bold)
         static let headline = SwiftUI.Font.system(size: 13, weight: .semibold)
         static let body = SwiftUI.Font.system(size: 13, weight: .regular)
         static let bodyMedium = SwiftUI.Font.system(size: 13, weight: .medium)
@@ -51,7 +57,14 @@ enum FL {
     }
 
     // MARK: 动效
-    static let chromeAnimation = Animation.easeOut(duration: 0.16)
+    static let chromeAnimation = Animation.easeOut(duration: 0.18)
+    static let hoverAnimation = Animation.easeOut(duration: 0.12)
+    enum Metric {
+        static let controlHeight: CGFloat = 38
+        static let iconButton: CGFloat = 34
+        static let panelWidth: CGFloat = 340
+        static let sourceWidth: CGFloat = 384
+    }
     /// 鼠标静止多久隐藏 chrome（秒）
     static let chromeIdleSeconds: Double = 2.8
 }
@@ -61,13 +74,30 @@ enum FL {
 extension View {
     /// 企业级浮层：ultraThinMaterial + 描边 + 柔和阴影。
     func flFloating(cornerRadius: CGFloat = FL.Radius.panel) -> some View {
-        self
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(FL.stroke, lineWidth: 1)
-            )
-            .shadow(color: .black.opacity(0.45), radius: 24, x: 0, y: 8)
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        return self
+            .background {
+                ZStack {
+                    shape.fill(.ultraThinMaterial)
+                    shape.fill(FL.panelTint)
+                    // 顶部内高光：企业级浮层的光感来源
+                    shape.strokeBorder(
+                        LinearGradient(colors: [FL.innerHighlight, .clear],
+                                       startPoint: .top, endPoint: .center),
+                        lineWidth: 1)
+                }
+            }
+            .overlay(shape.strokeBorder(FL.stroke, lineWidth: 1))
+            .shadow(color: .black.opacity(0.50), radius: 28, x: 0, y: 10)
+            .shadow(color: .black.opacity(0.25), radius: 6, x: 0, y: 2)
+    }
+
+    /// 面板内分节卡片底。
+    func flSectionCard() -> some View {
+        let shape = RoundedRectangle(cornerRadius: FL.Radius.card, style: .continuous)
+        return self
+            .background(FL.surface, in: shape)
+            .overlay(shape.strokeBorder(FL.hairline, lineWidth: 1))
     }
 
     /// 控件底：半透明面 + 描边。
@@ -95,7 +125,7 @@ struct FLSectionHeader: View {
             Text(title)
                 .font(FL.Font.micro)
                 .foregroundStyle(FL.textSecondary)
-                .kerning(0.8)
+                .kerning(1.0)
             Spacer()
         }
     }
@@ -110,13 +140,16 @@ struct FLSliderRow: View {
     let valueText: String
 
     var body: some View {
-        VStack(alignment: .leading, spacing: FL.Space.xs) {
+        VStack(alignment: .leading, spacing: FL.Space.sm) {
             HStack {
                 Text(label).font(FL.Font.body).foregroundStyle(FL.textPrimary)
                 Spacer()
                 Text(valueText)
                     .font(FL.Font.captionMedium.monospacedDigit())
-                    .foregroundStyle(FL.textSecondary)
+                    .foregroundStyle(FL.accent)
+                    .padding(.horizontal, FL.Space.sm)
+                    .padding(.vertical, 2)
+                    .background(FL.accent.opacity(0.10), in: Capsule())
             }
             Slider(value: $value, in: range, step: step)
                 .controlSize(.small)

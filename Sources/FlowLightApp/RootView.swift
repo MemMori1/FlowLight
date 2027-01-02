@@ -29,13 +29,13 @@ struct RootView: View {
 
             // 顶部渐变压暗，保证顶栏可读（不挡画面主体）
             VStack {
-                LinearGradient(colors: [.black.opacity(0.55), .clear],
+                LinearGradient(colors: [.black.opacity(0.62), .clear],
                                startPoint: .top, endPoint: .bottom)
-                    .frame(height: 96)
+                    .frame(height: 110)
                 Spacer()
-                LinearGradient(colors: [.clear, .black.opacity(0.55)],
+                LinearGradient(colors: [.clear, .black.opacity(0.62)],
                                startPoint: .top, endPoint: .bottom)
-                    .frame(height: 120)
+                    .frame(height: 132)
             }
             .ignoresSafeArea()
             .allowsHitTesting(false)
@@ -54,13 +54,14 @@ struct RootView: View {
                     }
                 }
                 .padding(.horizontal, FL.Space.xl)
-                .padding(.top, FL.Space.md)
+                .padding(.top, FL.Space.lg)
                 Spacer()
                 if let notice = model.stats.notice {
                     NoticeBanner(text: notice)
                         .padding(.bottom, FL.Space.md)
                 }
                 controlBar
+                    .padding(.horizontal, FL.Space.xl)
                     .padding(.bottom, FL.Space.xl)
             }
             .opacity(chromeVisible ? 1 : 0)
@@ -142,7 +143,7 @@ struct RootView: View {
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(FL.accent)
                 Text("FlowLight")
-                    .font(FL.Font.title)
+                    .font(FL.Font.brand)
                     .foregroundStyle(FL.textPrimary)
                 Text("流光")
                     .font(FL.Font.caption)
@@ -184,6 +185,9 @@ struct RootView: View {
                 NSApp.keyWindow?.toggleFullScreen(nil)
             }
         }
+        .padding(.horizontal, FL.Space.lg)
+        .padding(.vertical, FL.Space.sm)
+        .flFloating(cornerRadius: FL.Radius.bar)
         .padding(.horizontal, FL.Space.xl)
         .padding(.top, FL.Space.lg)
     }
@@ -191,7 +195,7 @@ struct RootView: View {
     // MARK: - 底部控制条
 
     private var controlBar: some View {
-        HStack(spacing: FL.Space.md) {
+        HStack(spacing: 10) {
             // 源切换
             Button {
                 showSourceSwitcher.toggle()
@@ -204,13 +208,13 @@ struct RootView: View {
                         .font(FL.Font.bodyMedium)
                         .foregroundStyle(FL.textPrimary)
                         .lineLimit(1)
-                        .frame(maxWidth: 190, alignment: .leading)
+                        .frame(maxWidth: 150, alignment: .leading)
                     Image(systemName: "chevron.up.chevron.down")
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(FL.textTertiary)
                 }
                 .padding(.horizontal, FL.Space.md)
-                .frame(height: 36)
+                .frame(height: FL.Metric.controlHeight)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -245,7 +249,7 @@ struct RootView: View {
                 }
                 .foregroundStyle(model.toneMapHDR ? FL.accent : FL.textPrimary)
                 .padding(.horizontal, FL.Space.md)
-                .frame(height: 36)
+                .frame(height: FL.Metric.controlHeight)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -269,7 +273,7 @@ struct RootView: View {
             .frame(minWidth: 64, alignment: .trailing)
 
             // 截图
-            IconButton(symbol: "camera", help: "截图（⌘⇧S）", active: false, size: 36) {
+            IconButton(symbol: "camera", help: "截图（⌘⇧S）", active: false, size: FL.Metric.controlHeight) {
                 model.onScreenshot?()
             }
 
@@ -297,8 +301,8 @@ struct RootView: View {
             .help(model.isRecording ? "停止录制（⌘R）" : "开始录制（⌘R）")
         }
         .padding(.horizontal, FL.Space.md)
-        .padding(.vertical, FL.Space.sm)
-        .flFloating(cornerRadius: 20)
+        .padding(.vertical, 10)
+        .flFloating(cornerRadius: FL.Radius.bar)
     }
 }
 
@@ -331,7 +335,7 @@ private struct IconButton: View {
     let symbol: String
     let help: String
     let active: Bool
-    var size: CGFloat = 32
+    var size: CGFloat = FL.Metric.iconButton
     let action: () -> Void
     @State private var hovering = false
 
@@ -348,7 +352,7 @@ private struct IconButton: View {
                     in: RoundedRectangle(cornerRadius: FL.Radius.control, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: FL.Radius.control, style: .continuous)
             .strokeBorder(active ? FL.accent.opacity(0.55) : FL.stroke, lineWidth: 1))
-        .onHover { hovering = $0 }
+        .onHover { hovering in withAnimation(FL.hoverAnimation) { self.hovering = hovering } }
         .help(help)
     }
 }
@@ -367,7 +371,7 @@ private struct ToggleChip: View {
             }
             .foregroundStyle(isOn ? FL.accent : FL.textSecondary)
             .padding(.horizontal, FL.Space.md)
-            .frame(height: 36)
+            .frame(height: FL.Metric.controlHeight)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -387,22 +391,24 @@ private struct SegmentedControl: View {
                     Text(label)
                         .font(FL.Font.bodyMedium)
                         .foregroundStyle(selection == value ? FL.textPrimary : FL.textSecondary)
-                        .padding(.horizontal, FL.Space.sm)
-                        .frame(height: 30)
+                        .padding(.horizontal, 10)
+                        .frame(minWidth: 40)
+                        .frame(height: 32)
                         .background(selection == value ? FL.surfaceSelected : Color.clear,
-                                    in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                    in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                         .overlay(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .strokeBorder(selection == value ? FL.accent.opacity(0.55) : Color.clear, lineWidth: 1)
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .strokeBorder(selection == value ? FL.accent.opacity(0.60) : Color.clear, lineWidth: 1)
                         )
+                        .shadow(color: selection == value ? .black.opacity(0.25) : .clear, radius: 4, y: 1)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
             }
         }
         .padding(3)
-        .background(FL.surface, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(FL.stroke, lineWidth: 1))
+        .background(Color.black.opacity(0.22), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(FL.hairline, lineWidth: 1))
     }
 }
 
@@ -421,6 +427,7 @@ private struct NoticeBanner: View {
         .padding(.horizontal, FL.Space.lg)
         .padding(.vertical, FL.Space.sm)
         .flFloating(cornerRadius: FL.Radius.capsule)
+        .frame(maxWidth: 640)
     }
 }
 
@@ -431,8 +438,8 @@ private struct StatsCard: View {
     let chain: String
 
     var body: some View {
-        VStack(alignment: .leading, spacing: FL.Space.md) {
-            HStack(spacing: FL.Space.xl) {
+        VStack(alignment: .leading, spacing: FL.Space.lg) {
+            HStack(alignment: .top, spacing: FL.Space.xxl) {
                 readout(value: "\(Int(stats.outFPS.rounded()))", unit: "fps", label: "出帧", tint: FL.textPrimary)
                 readout(value: String(format: "%.1f", stats.interpP50Ms), unit: "ms", label: "插帧 p50", tint: FL.accent)
                 readout(value: "\(stats.dropped)", unit: "", label: "丢帧",
@@ -448,19 +455,20 @@ private struct StatsCard: View {
                 .foregroundStyle(FL.textTertiary)
                 .lineLimit(1)
         }
-        .padding(FL.Space.lg)
+        .padding(.horizontal, FL.Space.xl)
+        .padding(.vertical, FL.Space.lg)
         .flFloating()
     }
 
     private func readout(value: String, unit: String, label: String, tint: Color) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
+        VStack(alignment: .leading, spacing: 3) {
             HStack(alignment: .firstTextBaseline, spacing: 3) {
                 Text(value).font(FL.Font.readout).foregroundStyle(tint)
                 if !unit.isEmpty {
                     Text(unit).font(FL.Font.readoutUnit).foregroundStyle(FL.textTertiary)
                 }
             }
-            Text(label).font(FL.Font.caption).foregroundStyle(FL.textSecondary)
+            Text(label).font(FL.Font.micro).kerning(0.6).foregroundStyle(FL.textTertiary)
         }
     }
 }
@@ -524,7 +532,7 @@ private struct SourceSwitcher: View {
             }
             .frame(maxHeight: 460)
         }
-        .frame(width: 360)
+        .frame(width: FL.Metric.sourceWidth)
         .background(Color(red: 0.07, green: 0.07, blue: 0.08))
         .preferredColorScheme(.dark)
     }
@@ -542,7 +550,9 @@ private struct SourceRow: View {
                 Image(systemName: item.kind.symbol)
                     .font(.system(size: 14, weight: .medium))
                     .foregroundStyle(selected ? FL.accent : FL.textSecondary)
-                    .frame(width: 22)
+                    .frame(width: 34, height: 34)
+                    .background(selected ? FL.accent.opacity(0.12) : FL.surface,
+                                in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                 VStack(alignment: .leading, spacing: 1) {
                     Text(item.title)
                         .font(FL.Font.bodyMedium)
@@ -561,13 +571,13 @@ private struct SourceRow: View {
                 }
             }
             .padding(.horizontal, FL.Space.md)
-            .frame(height: 44)
+            .frame(height: 52)
             .background(selected ? FL.surfaceSelected : (hovering ? FL.surfaceHover : Color.clear),
                         in: RoundedRectangle(cornerRadius: FL.Radius.control, style: .continuous))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .onHover { hovering = $0 }
+        .onHover { hovering in withAnimation(FL.hoverAnimation) { self.hovering = hovering } }
     }
 }
 
@@ -578,7 +588,7 @@ private struct InspectorPanel: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: FL.Space.xl) {
+            VStack(alignment: .leading, spacing: FL.Space.lg) {
                 HStack {
                     Text("控制").font(FL.Font.title).foregroundStyle(FL.textPrimary)
                     Spacer()
@@ -685,7 +695,7 @@ private struct InspectorPanel: View {
             }
             .padding(FL.Space.xl)
         }
-        .frame(width: 320)
+        .frame(width: FL.Metric.panelWidth)
         .frame(maxHeight: 720)
         .flFloating()
     }
@@ -696,6 +706,8 @@ private struct InspectorPanel: View {
             FLSectionHeader(title: title, symbol: symbol)
             content()
         }
+        .padding(FL.Space.lg)
+        .flSectionCard()
     }
 
     private func presetButton(_ name: String, _ detail: String, action: @escaping () -> Void) -> some View {
