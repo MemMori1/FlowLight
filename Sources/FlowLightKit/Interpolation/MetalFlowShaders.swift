@@ -85,35 +85,51 @@ kernel void flow_refine(texture2d<float, access::sample> flowLow [[texture(0)]],
 }
 
 
-// 字幕锁定（2027-01-02 用户报字幕仍抽风，静止保护第二轮）：
-// 真字幕是白笔画+黑描边、边缘抗锯齿与移动背景混合，边缘像素同点差大、
-// 单像素静止保护恰好盖不住最抖的那一圈；保护区也不扩张，字形外光晕照样被 warp 拉扯。
-// 检测：字幕带（下部/顶部）内 9 点邻域里，静止像素同时含极亮与极暗（白字+黑描边）
-// 且静止占比够 → 判定文字区，整片（含字形外 5-6px 光晕）锁最近原帧，不许 warp 动。
-// 人物边缘的静止侧只有背景一侧，极少同时含两极，不误锁；光流近零时不算（省采样）。
+// 字幕锁定（2027-01-02 用户报底部字幕在光流/RIFE 下仍闪烁，第三轮加强）：
+// 前两轮锁权重是软的（两极×静止占比连乘常落在 0.3-0.7），逐相位/逐帧对
+// 权重跳变本身就是闪烁；邻域 ±5px 在 3576 宽真源上盖不住字形笔画内部
+// （全白邻域凑不齐明暗两极）；静止容差 0.035 盖不住采集缩放/压缩噪声与
+// 半透明阴影下透出的移动背景。本轮：邻域半径按分辨率放大（约 1.2% 画面高，
+// 13 点两圈采样）、静止容差放宽到 0.065、极值中心锁（笔画/描边内部同点
+// 没变且亮度极端就锁，不必凑两极）、权重硬化（>0.55 直接全锁原帧，
+// <0.25 不锁），字幕带内判定到的文字区整片全锁、不再半锁脉动。
 static inline float flTextLock(texture2d<float, access::sample> prevY,
                                texture2d<float, access::sample> curY,
                                float2 uv, float2 wh, float flowMag) {
-    if (flowMag < 1.0) return 0.0;
-    if (!(uv.y > 0.62 || uv.y < 0.15)) return 0.0;
+    if (flowMag < 0.5) return 0.0;
+    if (!(uv.y > 0.66 || uv.y < 0.18)) return 0.0;
     constexpr sampler s(filter::linear, address::clamp_to_edge);
-    float2 offs[9] = { float2(0, 0), float2(5, 0), float2(-5, 0), float2(0, 5), float2(0, -5),
-                       float2(6, 6), float2(6, -6), float2(-6, 6), float2(-6, -6) };
+    float r = clamp(wh.y * 0.012, 6.0, 18.0);
+    float r2 = r * 0.5;
+    float2 offs[13] = { float2(0, 0),
+                        float2(r, 0), float2(-r, 0), float2(0, r), float2(0, -r),
+                        float2(r, r), float2(r, -r), float2(-r, r), float2(-r, -r),
+                        float2(r2, 0), float2(-r2, 0), float2(0, r2), float2(0, -r2) };
     float staticSum = 0.0;
     float mn = 1.0, mx = 0.0;
     int cnt = 0;
-    for (int i = 0; i < 9; i++) {
+    float centerStatic = 0.0, centerLuma = 0.0;
+    for (int i = 0; i < 13; i++) {
         float2 nuv = uv + offs[i] / wh;
         float a = prevY.sample(s, nuv).r;
         float b = curY.sample(s, nuv).r;
-        float st = 1.0 - smoothstep(0.006, 0.035, abs(a - b));
+        float st = 1.0 - smoothstep(0.012, 0.065, abs(a - b));
         staticSum += st;
-        if (st > 0.5) { mn = min(mn, a); mx = max(mx, a); cnt++; }
+        if (st > 0.35) { mn = min(mn, a); mx = max(mx, a); cnt++; }
+        if (i == 0) { centerStatic = st; centerLuma = (a + b) * 0.5; }
     }
-    if (cnt < 3) return 0.0;
-    float frac = staticSum / 9.0;
-    return smoothstep(0.65, 0.80, mx) * (1.0 - smoothstep(0.18, 0.32, mn))
-         * smoothstep(0.12, 0.30, frac);
+    float frac = staticSum / 13.0;
+    float lock = 0.0;
+    if (cnt >= 2) {
+        lock = smoothstep(0.52, 0.68, mx) * (1.0 - smoothstep(0.22, 0.42, mn))
+             * smoothstep(0.08, 0.22, frac);
+    }
+    // 极值中心锁：白笔画/黑描边内部邻域单极，但同点静止+亮度极端+邻域多静止
+    float extreme = max(smoothstep(0.55, 0.72, centerLuma),
+                        1.0 - smoothstep(0.16, 0.34, centerLuma));
+    lock = max(lock, centerStatic * smoothstep(0.30, 0.60, frac) * extreme);
+    // 硬化：全锁或不锁，消掉半锁权重逐相位脉动
+    return smoothstep(0.25, 0.55, lock);
 }
 
 kernel void warp_blend(texture2d<float, access::sample> prevY [[texture(0)]],
@@ -177,6 +193,8 @@ kernel void warp_blend(texture2d<float, access::sample> prevY [[texture(0)]],
     float y1 = curY.sample(s, uv).r;
     // 容噪放宽：窗口采集缩放+压缩噪声同点差可达 0.02-0.03，旧阈值 0.018 盖不住
     float staticW = 1.0 - smoothstep(0.006, 0.035, abs(y0 - y1));
+    float staticWide = (uv.y > 0.66 || uv.y < 0.18)
+        ? 1.0 - smoothstep(0.012, 0.065, abs(y0 - y1)) : 0.0;
     float textLock = flTextLock(prevY, curY, uv, wh, max(fl, bl));
 
     float3 A = flYUVToRGB(yA, prevUV.sample(s, uv0).rg);
@@ -184,7 +202,7 @@ kernel void warp_blend(texture2d<float, access::sample> prevY [[texture(0)]],
     // 相位权重代替 50/50：t=0.25 更信 prev-warp，远帧错位贡献的鬼影减半
     float3 warped = mix(A, B, t);
     float3 rgb = warped;
-    bool needOrig = (conf < 0.98) || (staticW > 0.01) || (photoErr > 0.06) || (textLock > 0.01);
+    bool needOrig = (conf < 0.98) || (staticW > 0.01) || (staticWide > 0.01) || (photoErr > 0.06) || (textLock > 0.01);
     float3 F0 = float3(0.0), F1 = float3(0.0);
     if (needOrig) {
         F0 = flYUVToRGB(y0, prevUV.sample(s, uv).rg);
@@ -266,8 +284,8 @@ kernel void warp_blend(texture2d<float, access::sample> prevY [[texture(0)]],
     // 平滑纹理平移时同点差也小，无门控会把运动冻住。
     // 门控调灵敏（慢摇时 photoErr/maxDev 都小，旧门控只压一半、逐相位残影抽风）；
     // 锁软最近原帧而非 mix(F0,F1,t)：t 混合在同点差非零处逐相位亮度脉动。
-    float staticGate = max(smoothstep(0.005, 0.02, photoErr), smoothstep(0.6, 1.8, maxDev));
-    float lockW = max(staticW * staticGate, textLock);
+    float staticGate = max(smoothstep(0.003, 0.012, photoErr), smoothstep(0.4, 1.2, maxDev));
+    float lockW = max(max(staticW, staticWide) * staticGate, textLock);
     if (lockW > 0.01) {
         rgb = mix(rgb, mix(F0, F1, smoothstep(0.35, 0.65, t)), lockW);
     }
@@ -441,7 +459,9 @@ kernel void warp_blend_p010(texture2d<float, access::sample> prevY [[texture(0)]
             float y0 = prevY.sample(s, uv).r;
             float y1 = curY.sample(s, uv).r;
             float staticW = 1.0 - smoothstep(0.006, 0.035, abs(y0 - y1));
-            bool needOrig = (conf < 0.98) || (staticW > 0.01) || (photoErr > 0.06) || (failW > 0.0) || (textLock > 0.01);
+            float staticWide = (uv.y > 0.66 || uv.y < 0.18)
+                ? 1.0 - smoothstep(0.012, 0.065, abs(y0 - y1)) : 0.0;
+            bool needOrig = (conf < 0.98) || (staticW > 0.01) || (staticWide > 0.01) || (photoErr > 0.06) || (failW > 0.0) || (textLock > 0.01);
             float3 F0 = float3(0.0), F1 = float3(0.0);
             if (needOrig) {
                 F0 = flYUV10ToRGB(y0 * 1023.0, prevUV.sample(s, uv).rg * 1023.0);
@@ -458,8 +478,8 @@ kernel void warp_blend_p010(texture2d<float, access::sample> prevY [[texture(0)]
             if (failW > 0.0) {
                 rgb = mix(rgb, mix(F0, F1, smoothstep(0.35, 0.65, t)), failW);
             }
-            float staticGate = max(smoothstep(0.005, 0.02, photoErr), smoothstep(0.6, 1.8, maxDev));
-            float lockW = max(staticW * staticGate, textLock);
+            float staticGate = max(smoothstep(0.003, 0.012, photoErr), smoothstep(0.4, 1.2, maxDev));
+            float lockW = max(max(staticW, staticWide) * staticGate, textLock);
             if (lockW > 0.01) {
                 rgb = mix(rgb, mix(F0, F1, smoothstep(0.35, 0.65, t)), lockW);
             }

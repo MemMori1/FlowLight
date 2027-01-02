@@ -5,13 +5,13 @@
 #   - 已验证什么 → verified（带命令 + 数字 + 日期）
 #   - 进行中 / 下一步 → next
 #   - 已知问题 / 踩过的坑 → known_issues / pitfalls（后来者别再踩）
-# 更新时间：2027-01-02 19:05 (+08:00)（补齐 01-02 全天迭代至 v0.15.6；此前停在 01-01 23:50 窗口源，未随每轮更新）
+# 更新时间：2027-01-02 19:12 (+08:00)（字幕锁定第三轮 v0.15.7）
 # ============================================================================
 
 meta:
   project: FlowLight（流光）— Mac 实时采集 · 插帧 · 超分 · 录制
   updated_at: "2027-01-02T19:05:00+08:00"
-  updated_by: 缪 / Muse（01-02 全天迭代：UI 液态玻璃/设置中心/滤镜/回溯/裁剪/音频混音/RIFE/卡顿三修，至 v0.15.6）
+  updated_by: 缪 / Muse（01-02 全天迭代至 v0.15.7 字幕锁定第三轮）
   workspace: /Volumes/其它/streaming
   code_root: /Volumes/其它/streaming/FlowLight
   docs:
@@ -31,7 +31,7 @@ meta:
 howto:
   env: "export CLANG_MODULE_CACHE_PATH=/tmp/mc SWIFT_MODULECACHE_PATH=/tmp/sc"
   build: "cd FlowLight && swift build --disable-sandbox --scratch-path /tmp/fl-build"
-  test: "swift test --disable-sandbox --scratch-path /tmp/fl-build   # 155 tests（v0.15.6）"
+  test: "swift test --disable-sandbox --scratch-path /tmp/fl-build   # 158 tests（v0.15.7）"
   run_app: "/tmp/fl-build/debug/FlowLight   # 或 swift run FlowLight"
   bench: "/tmp/fl-build/debug/flowlight-bench <cmd>"
   bench_cmds:
@@ -144,7 +144,7 @@ modules:
   interpolation_extra:
     adaptive_3x_4x: done     # v0.7.4 起自适应目标帧率+强制3x/4x；自适应=刷新率整数分频最高档（24@160→80，不冲120 judder）
     source_rate_estimate: done # v0.8.4 唯一帧吸附23.976/24/25/29.97/30/48/50/59.94/60自动重规划；v0.15.6加短间隔簇识别被压低的源
-    subtitle_lock: done      # v0.8.3 flTextLock字幕带静止双极整片锁原帧；RIFE v0.15.2同法全分辨率混合
+    subtitle_lock: done      # v0.15.7第三轮：权重硬化全锁/邻域按分辨率放大13点/静止容差放宽/极值中心锁；RIFE加行内填满+膨胀2圈+跨帧衰减保持
     ghost_fix: done          # v0.7.5静止区保护+光度一致性+3x3候选+相位权重；用户评价非常完美
     rife: done               # v0.15.0自转小画布640x384/768x448 fp16只做2x按源帧率选画布，ANE推理19.2/28.1ms；现成960版M4跑49ms不实时。详见docs/RIFE.md
   features_0102:
@@ -193,7 +193,7 @@ verified:
   - { date: "2027-01-01", item: "吞吐 60→120", result: "LLFI 14.2ms / MetalFlow 4K 24ms vs 预算 8.33ms → 不可行（已自动直通保护）", cmd: "flowlight-bench rate" }
   - { date: "2027-01-01", item: "刷新率匹配", result: "4K@160Hz 可选 30/50/60/120/144/160；目标 30/60→120Hz，24→144Hz", cmd: "flowlight-bench modes" }
 
-  - { date: "2027-01-02", item: "单测", result: "155 tests, 0 failures（v0.15.6）", cmd: "swift test" }
+  - { date: "2027-01-02", item: "单测", result: "158 tests, 0 failures（v0.15.7，新增噪声字幕全锁/行内填满/跨帧保持3例）", cmd: "swift test" }
   - { date: "2027-01-02", item: "Infuse 24fps 电影源", result: "识别23.976重规划3x→72fps，p50约25ms；全屏周期突降/卡顿经diagnostics.log定位三轮修复至v0.15.6，待用户全屏复验", cmd: "diagnostics.log" }
   - { date: "2027-01-02", item: "RIFE 推理 M4", result: "640x384 ANE p50 19.2ms / 768x448 28.1ms；960现成版49.2ms超预算不用", cmd: "bench / docs/RIFE.md" }
   - { date: "2027-01-02", item: "滤镜着色器", result: "2560x1440 p50 0.68ms / 4K 1.02ms", cmd: "bench" }
@@ -383,8 +383,16 @@ changelog:
       - "卡顿三修：diagnostics.log突降日志→队头填帧改混合→切镜自适应→缺帧跨隙回归修复（b84490d..706b422 v0.15.6，155 tests）"
       - "未验证：v0.15.6 Infuse全屏卡顿复验、RIFE观感、音频混音真机(无麦)、采集卡全套(无卡)、公证DMG"
 
+  - date: "2027-01-02"
+    summary: "字幕锁定第三轮 v0.15.7：用户报RIFE/光流底部字幕仍闪"
+    items:
+      - "根因判断：锁权重软(0.3-0.7)逐相位/逐帧对跳变本身即闪；邻域±5px在3576宽真源盖不住笔画内部单极区；静止容差0.035/2-9盖不住采集噪声与半透明阴影透背景。diagnostics.log当时in24/out72/p50约24ms稳定，非帧率问题"
+      - "光流flTextLock：邻域半径按画面高1.2%放大(6-18px)13点两圈、静止容差0.012-0.065、极值中心锁、权重硬化>0.55全锁原帧；staticWide宽静止保护与候选搜索解耦，门控更灵敏(8/10bit同步)"
+      - "RIFE mask：容差4-20、邻域±5/7、阈值放宽、硬化255、字幕行内首尾整段填满、膨胀2圈、跨帧衰减保持x0.65防逐对开关；亮度预计算抵消采样增加"
+      - "验证：158 tests全过；bench quality字幕带场景4 t=0.5 36.23dB(前34.95)；稳定签名v0.15.7 build157装/Applications单实例preflight=true。未验证：Infuse真源字幕还闪不闪待用户重选源全屏看（重启后源回测试图案）"
+
 next:
-  - { id: 1, prio: P1, item: "用户复验 v0.15.6：Infuse重选源全屏几分钟看卡顿/出帧72；还卡读diagnostics.log的filled/gap/cut/rawCut/detected" }
+  - { id: 1, prio: P1, item: "用户复验 v0.15.7：Infuse重选源全屏看底部字幕还闪不闪(RIFE 2x与光流3x各看)+卡顿/出帧72；还闪/还卡读diagnostics.log" }
   - { id: 2, prio: P1, item: "无纹理纯色物体的遮挡（光流固有短板）：确认接受，或加静态物体兜底" }
   - { id: 3, prio: P1, item: "soak 8h（现在 40 分钟已验证内存持平）" }
   - { id: 4, prio: P2, item: "P5 收尾：Developer ID 签名 + notarytool 公证（需证书）、DMG、兼容矩阵（M1–M4 / macOS 26.x）、Beta" }
@@ -395,5 +403,5 @@ files_hint:
   kit: "Sources/FlowLightKit/{Core,Scheduling,Capability,Capture,Interpolation,Upscaling,Audio,Recording,Settings,Diagnostics}"
   app: "Sources/FlowLightApp/{AppDelegate,AppModel,RootView,MetalPreviewView,PipelineCoordinator,HUDView,ShaderSource,main}"
   bench: "Sources/FlowLightBench/main.swift"
-  tests: "Tests/FlowLightTests（155，v0.15.6）"
+  tests: "Tests/FlowLightTests（158，v0.15.7）"
   docs_scripts: ".build/md2docx.py（md → docx 排版脚本，用 --scratch 方式跑 python）"

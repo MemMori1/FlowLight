@@ -95,6 +95,58 @@ final class RIFETests: XCTestCase {
         XCTAssertLessThan(mask.max() ?? 0, 30)
     }
 
+    func testSubtitleMaskHardLocksNoisySubtitle() {
+        // 第三轮：采集噪声下字幕同点差可达 ~14，旧容差 2-9 会半锁脉动；
+        // 新容差+硬化应全锁 255
+        let w = 320, h = 180
+        var prev = synthFrame(w: w, h: h, shift: 0, subtitleX: 100)
+        var cur = synthFrame(w: w, h: h, shift: 8, subtitleX: 100)
+        // 给 cur 全图加 ±7 交替噪声
+        for i in stride(from: 0, to: cur.count, by: 4) {
+            let n = ((i / 4) % 2 == 0) ? 7 : -7
+            for k in 0..<3 {
+                cur[i + k] = UInt8(max(0, min(255, Int(cur[i + k]) + n)))
+            }
+        }
+        _ = prev
+        let mask = RIFEBackend.subtitleLockMask(prev: prev, cur: cur, width: w, height: h)
+        XCTAssertEqual(mask[(h * 3 / 4 + 12) * w + 132], 255)
+    }
+
+    func testSubtitleMaskFillsGapBetweenGlyphs() {
+        // 两块字幕中间留 40px 背景间隙：行内填满后间隙也全锁，
+        // 字间背景不再 warp/原帧交替
+        let w = 320, h = 180
+        func frame(shift: Int) -> [UInt8] {
+            var buf = synthFrame(w: w, h: h, shift: shift, subtitleX: 60)
+            // 第二块（synthFrame 只画一块，手动补）
+            for y in (h * 3 / 4)..<(h * 3 / 4 + 24) {
+                for x in 164..<228 {
+                    let core = y >= h * 3 / 4 + 4 && y < h * 3 / 4 + 20 && x >= 168 && x < 224
+                    let g: UInt8 = core ? 245 : 10
+                    let i = (y * w + x) * 4
+                    buf[i] = g; buf[i + 1] = g; buf[i + 2] = g; buf[i + 3] = 255
+                }
+            }
+            return buf
+        }
+        let mask = RIFEBackend.subtitleLockMask(prev: frame(shift: 0), cur: frame(shift: 8),
+                                                width: w, height: h)
+        // 间隙中心 x=144（两块之间）
+        XCTAssertEqual(mask[(h * 3 / 4 + 12) * w + 144], 255)
+    }
+
+    func testDecayedMaskHoldsAcrossFrames() {
+        let prev: [UInt8] = [255, 100, 0]
+        let cur: [UInt8] = [0, 200, 0]
+        let out = RIFEBackend.decayedMask(current: cur, previous: prev)
+        XCTAssertEqual(out[0], 165)  // 255*0.65 保持，防逐对开关
+        XCTAssertEqual(out[1], 200)  // 当前更强取当前
+        XCTAssertEqual(out[2], 0)
+        // 尺寸不一致（换源）直接用当前
+        XCTAssertEqual(RIFEBackend.decayedMask(current: cur, previous: []), cur)
+    }
+
     func testBackendRejectsHDR() {
         let b = RIFEBackend()
         let cfg = InterpolationConfig(width: 1920, height: 1080, pixelFormat: .p010,

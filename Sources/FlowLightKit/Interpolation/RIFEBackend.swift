@@ -30,6 +30,9 @@ public final class RIFEBackend: InterpolationBackend {
     private let queue = DispatchQueue(label: "flowlight.rife", qos: .userInteractive)
     private var tearingDown = false
     private let lock = NSLock()
+    /// 上一对的字幕锁定 mask（跨帧衰减保持，防检测逐对开关跳变=闪烁）。
+    /// 只在串行 queue 的 writeOutput 里读写。
+    private var prevSubtitleMask: [UInt8] = []
 
     // 模型画布与 fit 区（prepare 时按源宽高比算定）
     private var canvasW = 640, canvasH = 384
@@ -209,6 +212,7 @@ public final class RIFEBackend: InterpolationBackend {
         lock.lock(); tearingDown = true; lock.unlock()
         // 等队列里在途推理收尾再放模型，避免 prediction 中途释放
         queue.sync {}
+        prevSubtitleMask = []
         model = nil
         config = nil
         pool = nil
@@ -311,7 +315,9 @@ public final class RIFEBackend: InterpolationBackend {
             throw FLError.backendFailed(.rife, Int32(err), "vImageScale 输出失败")
         }
         // 字幕锁定：mask 在 fit 分辨率算（prev/cur fit 图现成），混合在全分辨率做。
-        let mask = Self.subtitleLockMask(prev: prevFit, cur: curFit, width: fitW, height: fitH)
+        let rawMask = Self.subtitleLockMask(prev: prevFit, cur: curFit, width: fitW, height: fitH)
+        let mask = Self.decayedMask(current: rawMask, previous: prevSubtitleMask)
+        prevSubtitleMask = mask
         applySubtitleLock(mask: mask, prevBuffer: prevBuffer, curBuffer: curBuffer,
                           format: format, outputBase: base,
                           outputRowBytes: CVPixelBufferGetBytesPerRow(output),
@@ -325,28 +331,57 @@ public final class RIFEBackend: InterpolationBackend {
         return t * t * (3 - 2 * t)
     }
 
+    /// 跨帧保持：mask 与上一对取衰减 max（×0.65）。检测在阈值边缘逐对
+    /// 开关是闪烁来源之一；字幕消失后约 3 对衰减完，残留锁的是原帧
+    /// 平均、只轻微压背景，不留字幕残影。
+    static func decayedMask(current: [UInt8], previous: [UInt8]) -> [UInt8] {
+        guard current.count == previous.count, !current.isEmpty else { return current }
+        var out = current
+        for i in out.indices {
+            let held = UInt8(Float(previous[i]) * 0.65)
+            if held > out[i] { out[i] = held }
+        }
+        return out
+    }
+
     /// fit 分辨率锁定 mask（0-255，行优先 fitW×fitH，只算字幕带，其余 0）。
-    /// 检测同光流 flTextLock：字幕带（下部 >60% / 顶部 <15%）9 点邻域里
-    /// 静止像素同时含极亮与极暗（白字+黑描边）且静止占比够 → 文字区整片锁；
-    /// 另加静止极值锁：笔画内部邻域全白/全黑、凑不齐两极，但同点没变且
-    /// 亮度极端（字幕笔画/描边），邻域大多静止时也锁。普通静止背景
-    /// （亮度中段）不锁，不冻画面。最后 3×3 膨胀一圈盖抗锯齿边缘与光晕，
-    /// 也让 mask 逐帧更稳、少在边缘开关跳变。
+    /// 2027-01-02 第三轮加强（用户报 RIFE/光流底部字幕仍闪）：静止容差
+    /// 2-9 → 4-20（采集缩放噪声+半透明阴影透背景）、邻域 ±3/4 → ±5/7
+    /// 两圈 13 点、两极/极值阈值放宽、权重硬化（>0.55 全锁 255，
+    /// 消半锁脉动）；检出字幕行后行内首尾锁定点之间整段填满全锁
+    /// （字间背景不再 warp/原帧交替）；膨胀 1 圈 → 2 圈盖光晕。
+    /// 普通静止中灰背景仍不锁（极值/两极都不满足），不冻画面。
     static func subtitleLockMask(prev: [UInt8], cur: [UInt8], width w: Int, height h: Int) -> [UInt8] {
         var mask = [UInt8](repeating: 0, count: w * h)
         guard prev.count >= w * h * 4, cur.count >= w * h * 4, w > 8, h > 8 else { return mask }
-        let offs: [(Int, Int)] = [(0, 0), (3, 0), (-3, 0), (0, 3), (0, -3),
-                                  (4, 4), (4, -4), (-4, 4), (-4, -4)]
+        // 预计算亮度，避免 13 点邻域重复算
+        var prevL = [UInt8](repeating: 0, count: w * h)
+        var curL = [UInt8](repeating: 0, count: w * h)
         prev.withUnsafeBufferPointer { p in
             cur.withUnsafeBufferPointer { c in
+                prevL.withUnsafeMutableBufferPointer { pl in
+                    curL.withUnsafeMutableBufferPointer { cl in
+                        DispatchQueue.concurrentPerform(iterations: h) { y in
+                            var i = y * w * 4
+                            for x in 0..<w {
+                                pl[y * w + x] = UInt8((Int(p[i]) + 2 * Int(p[i + 1]) + Int(p[i + 2])) >> 2)
+                                cl[y * w + x] = UInt8((Int(c[i]) + 2 * Int(c[i + 1]) + Int(c[i + 2])) >> 2)
+                                i += 4
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let offs: [(Int, Int)] = [(0, 0), (5, 0), (-5, 0), (0, 5), (0, -5),
+                                  (7, 7), (7, -7), (-7, 7), (-7, -7),
+                                  (2, 0), (-2, 0), (0, 2), (0, -2)]
+        prevL.withUnsafeBufferPointer { p in
+            curL.withUnsafeBufferPointer { c in
                 mask.withUnsafeMutableBufferPointer { m in
                     DispatchQueue.concurrentPerform(iterations: h) { y in
                         let v = Float(y) / Float(h)
-                        guard v > 0.60 || v < 0.15 else { return }
-                        func luma(_ buf: UnsafeBufferPointer<UInt8>, _ x: Int, _ yy: Int) -> Float {
-                            let i = (yy * w + x) * 4
-                            return Float(Int(buf[i]) + 2 * Int(buf[i + 1]) + Int(buf[i + 2])) * 0.25
-                        }
+                        guard v > 0.58 || v < 0.16 else { return }
                         for x in 0..<w {
                             var staticSum: Float = 0
                             var mn: Float = 255, mx: Float = 0
@@ -356,48 +391,64 @@ public final class RIFEBackend: InterpolationBackend {
                             for (k, o) in offs.enumerated() {
                                 let nx = max(0, min(w - 1, x + o.0))
                                 let ny = max(0, min(h - 1, y + o.1))
-                                let a = luma(p, nx, ny)
-                                let b = luma(c, nx, ny)
-                                // 容噪同光流：同点差 smoothstep 0.006-0.035（×255 ≈ 2-9）
-                                let st = 1 - smoothstep(2, 9, abs(a - b))
+                                let a = Float(p[ny * w + nx])
+                                let b = Float(c[ny * w + nx])
+                                let st = 1 - smoothstep(4, 20, abs(a - b))
                                 staticSum += st
-                                if st > 0.5 { mn = min(mn, a); mx = max(mx, a); cnt += 1 }
+                                if st > 0.35 { mn = min(mn, a); mx = max(mx, a); cnt += 1 }
                                 if k == 0 { centerStatic = st; centerLuma = (a + b) * 0.5 }
                             }
-                            let frac = staticSum / 9
+                            let frac = staticSum / 13
                             var lock: Float = 0
-                            if cnt >= 3 {
-                                lock = smoothstep(166, 204, mx)
-                                     * (1 - smoothstep(46, 82, mn))
-                                     * smoothstep(0.12, 0.30, frac)
+                            if cnt >= 2 {
+                                lock = smoothstep(130, 175, mx)
+                                     * (1 - smoothstep(55, 110, mn))
+                                     * smoothstep(0.08, 0.22, frac)
                             }
-                            let extreme = max(smoothstep(155, 195, centerLuma),
-                                              1 - smoothstep(35, 70, centerLuma))
-                            lock = max(lock, centerStatic * smoothstep(0.55, 0.85, frac) * extreme)
-                            m[y * w + x] = UInt8(max(0, min(1, lock)) * 255)
+                            let extreme = max(smoothstep(140, 185, centerLuma),
+                                              1 - smoothstep(40, 95, centerLuma))
+                            lock = max(lock, centerStatic * smoothstep(0.30, 0.60, frac) * extreme)
+                            // 硬化：全锁或不锁
+                            m[y * w + x] = UInt8(smoothstep(0.25, 0.55, lock) * 255)
                         }
                     }
                 }
             }
         }
-        // 3×3 膨胀：盖字形外一圈抗锯齿/光晕（fit 1px ≈ 全幅 2-3px）
-        let src = mask
-        src.withUnsafeBufferPointer { s in
-            mask.withUnsafeMutableBufferPointer { m in
-                DispatchQueue.concurrentPerform(iterations: h) { y in
-                    let v = Float(y) / Float(h)
-                    guard v > 0.60 || v < 0.15 else { return }
-                    for x in 0..<w {
-                        var best = s[y * w + x]
-                        if best == 255 { continue }
-                        for dy in -1...1 {
-                            let ny = max(0, min(h - 1, y + dy))
-                            for dx in -1...1 {
-                                let nx = max(0, min(w - 1, x + dx))
-                                best = max(best, s[ny * w + nx])
+        // 行内填满：检出字幕行（强锁像素够多）后首尾之间整段全锁，
+        // 字间/行内背景不再与原帧交替闪
+        let rowThreshold = max(24, w / 32)
+        for y in 0..<h {
+            let v = Float(y) / Float(h)
+            guard v > 0.58 || v < 0.16 else { continue }
+            var count = 0, minX = w, maxX = -1
+            for x in 0..<w where mask[y * w + x] > 128 {
+                count += 1; minX = min(minX, x); maxX = max(maxX, x)
+            }
+            if count >= rowThreshold, maxX > minX {
+                for x in minX...maxX { mask[y * w + x] = 255 }
+            }
+        }
+        // 膨胀两圈：盖字形外抗锯齿/光晕（fit 2px ≈ 全幅 9px）
+        for _ in 0..<2 {
+            let src = mask
+            src.withUnsafeBufferPointer { sbuf in
+                mask.withUnsafeMutableBufferPointer { m in
+                    DispatchQueue.concurrentPerform(iterations: h) { y in
+                        let v = Float(y) / Float(h)
+                        guard v > 0.55 || v < 0.19 else { return }
+                        for x in 0..<w {
+                            if sbuf[y * w + x] == 255 { m[y * w + x] = 255; continue }
+                            var best = sbuf[y * w + x]
+                            for dy in -1...1 {
+                                let ny = max(0, min(h - 1, y + dy))
+                                for dx in -1...1 {
+                                    let nx = max(0, min(w - 1, x + dx))
+                                    best = max(best, sbuf[ny * w + nx])
+                                }
                             }
+                            m[y * w + x] = best
                         }
-                        m[y * w + x] = best
                     }
                 }
             }
@@ -459,7 +510,7 @@ public final class RIFEBackend: InterpolationBackend {
         mask.withUnsafeBufferPointer { m in
             DispatchQueue.concurrentPerform(iterations: H) { y in
                 let v = Float(y) / Float(H)
-                guard v > 0.60 || v < 0.15 else { return }
+                guard v > 0.55 || v < 0.19 else { return }
                 let fy = min(fh - 1, y * fh / H)
                 let mRow = fy * fw
                 var d = y * outputRowBytes
