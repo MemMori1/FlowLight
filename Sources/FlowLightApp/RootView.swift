@@ -138,18 +138,18 @@ struct RootView: View {
         VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: FL.Space.sm) {
                 Text(selectedSource?.title ?? model.stats.sourceLabel)
-                    .font(.system(size: 17, weight: .semibold))
+                    .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(FL.textPrimary)
                     .lineLimit(1)
                 if model.isRecording {
                     HStack(spacing: 5) {
-                        Circle().fill(FL.danger).frame(width: 8, height: 8)
+                        Circle().fill(FL.danger).frame(width: 7, height: 7)
                         Text("REC")
-                            .font(.system(size: 11, weight: .bold, design: .monospaced))
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
                             .foregroundStyle(FL.textPrimary)
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
                     .glassEffect(.regular.tint(FL.danger.opacity(0.35)), in: Capsule())
                 }
             }
@@ -159,7 +159,7 @@ struct RootView: View {
                 .lineLimit(1)
         }
         .shadow(color: .black.opacity(0.55), radius: 8, y: 1)
-        .frame(maxWidth: 420, alignment: .leading)
+        .frame(maxWidth: 360, alignment: .leading)
     }
 
     private var topButtons: some View {
@@ -208,15 +208,15 @@ struct RootView: View {
         } label: {
             HStack(spacing: FL.Space.sm) {
                 Image(systemName: selectedSource?.kind.symbol ?? "square.grid.3x3")
-                    .font(.system(size: 14, weight: .medium))
+                    .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(FL.accent)
                 Text(selectedSource?.title ?? "选择源")
                     .font(FL.Font.bodyMedium)
                     .foregroundStyle(FL.textPrimary)
                     .lineLimit(1)
-                    .frame(maxWidth: 132, alignment: .leading)
+                    .frame(maxWidth: 112, alignment: .leading)
                 Image(systemName: "chevron.up.chevron.down")
-                    .font(.system(size: 10, weight: .semibold))
+                    .font(.system(size: 9, weight: .semibold))
                     .foregroundStyle(FL.textTertiary)
             }
             .padding(.horizontal, FL.Space.lg)
@@ -243,7 +243,7 @@ struct RootView: View {
                 withAnimation(chromeAnim) { showPanel = true }
             }
         }
-        .padding(4)
+        .padding(3)
         .flGlassCapsule()
     }
 
@@ -251,12 +251,12 @@ struct RootView: View {
                                help: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 5) {
-                Image(systemName: symbol).font(.system(size: 12, weight: .semibold))
+                Image(systemName: symbol).font(.system(size: 11, weight: .semibold))
                 Text(label).font(FL.Font.bodyMedium)
             }
             .foregroundStyle(isOn ? Color.black.opacity(0.85) : FL.textPrimary)
-            .padding(.horizontal, 14)
-            .frame(height: 36)
+            .padding(.horizontal, 11)
+            .frame(height: 30)
             .background(isOn ? Color.white.opacity(0.92) : Color.clear, in: Capsule())
             .contentShape(Capsule())
         }
@@ -288,12 +288,12 @@ struct RootView: View {
                 if model.isRecording {
                     RoundedRectangle(cornerRadius: 5, style: .continuous)
                         .fill(Color.white)
-                        .frame(width: 17, height: 17)
+                        .frame(width: 14, height: 14)
                 } else {
-                    Circle().fill(FL.danger).frame(width: 20, height: 20)
+                    Circle().fill(FL.danger).frame(width: 16, height: 16)
                 }
             }
-            .frame(width: 52, height: 52)
+            .frame(width: 42, height: 42)
             .contentShape(Circle())
         }
         .buttonStyle(.plain)
@@ -318,7 +318,7 @@ private struct GlassIconButton: View {
     var body: some View {
         Button(action: action) {
             Image(systemName: symbol)
-                .font(.system(size: 16, weight: .medium))
+                .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(active ? FL.accent : FL.textPrimary)
                 .frame(width: FL.Metric.iconButton, height: FL.Metric.iconButton)
                 .contentShape(Circle())
@@ -351,9 +351,9 @@ private struct SegmentedControl: View {
                     Text(label)
                         .font(FL.Font.bodyMedium)
                         .foregroundStyle(selection == value ? Color.black.opacity(0.85) : FL.textSecondary)
-                        .padding(.horizontal, 12)
-                        .frame(minWidth: 44)
-                        .frame(height: 36)
+                        .padding(.horizontal, 10)
+                        .frame(minWidth: 36)
+                        .frame(height: 30)
                         .background {
                             if selection == value {
                                 Capsule()
@@ -366,7 +366,7 @@ private struct SegmentedControl: View {
                 .buttonStyle(.plain)
             }
         }
-        .padding(4)
+        .padding(3)
         .modifier(SegmentedTrack(onGlass: onGlass))
     }
 }
@@ -387,7 +387,7 @@ private struct NoticeBanner: View {
     var body: some View {
         HStack(spacing: FL.Space.sm) {
             Image(systemName: "exclamationmark.triangle.fill")
-                .font(.system(size: 12, weight: .semibold))
+                .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(FL.warn)
             Text(text)
                 .font(FL.Font.captionMedium)
@@ -395,9 +395,9 @@ private struct NoticeBanner: View {
                 .lineLimit(2)
         }
         .padding(.horizontal, FL.Space.lg)
-        .padding(.vertical, 10)
+        .padding(.vertical, 8)
         .glassEffect(.regular.tint(FL.warn.opacity(0.18)), in: Capsule())
-        .frame(maxWidth: 640)
+        .frame(maxWidth: 560)
     }
 }
 
@@ -407,39 +407,42 @@ private struct StatsCard: View {
     let stats: PipelineStats
     let chain: String
 
+    // 小巧玻璃卡：2×2 关键数字 + 一行次级，不做横幅
     var body: some View {
-        VStack(alignment: .leading, spacing: FL.Space.lg) {
-            HStack(alignment: .top, spacing: FL.Space.xxl) {
+        VStack(alignment: .leading, spacing: FL.Space.md) {
+            HStack(alignment: .top, spacing: FL.Space.xl) {
                 readout(value: "\(Int(stats.outFPS.rounded()))", unit: "fps", label: "出帧", tint: FL.textPrimary)
                 readout(value: String(format: "%.1f", stats.interpP50Ms), unit: "ms", label: "插帧 p50", tint: FL.accent)
+            }
+            HStack(alignment: .top, spacing: FL.Space.xl) {
                 readout(value: "\(stats.dropped)", unit: "", label: "丢帧",
                         tint: stats.dropped > 0 ? FL.warn : FL.textPrimary)
                 readout(value: String(format: "%.1f", stats.gpuMs), unit: "ms", label: "GPU", tint: FL.textPrimary)
             }
-            Divider().overlay(FL.hairline)
-            Text("入 \(Int(stats.inFPS.rounded())) fps · 显示 \(Int(stats.displayHz.rounded()))Hz · 重复 \(stats.repeated) · 延迟 \(String(format: "%.1f", stats.presentLatencyMs))ms")
-                .font(FL.Font.caption.monospacedDigit())
-                .foregroundStyle(FL.textSecondary)
-            Text("CPU \(Int(stats.cpuPercent.rounded()))% · 内存 \(Int(stats.memoryMB.rounded()))MB · MetalFX \(stats.metalFXFrames) · 音频\(stats.audioOn ? "开" : "关") · \(chain)")
+            Text("入 \(Int(stats.inFPS.rounded())) · \(Int(stats.displayHz.rounded()))Hz · 延迟 \(String(format: "%.1f", stats.presentLatencyMs))ms")
                 .font(FL.Font.caption.monospacedDigit())
                 .foregroundStyle(FL.textTertiary)
                 .lineLimit(1)
         }
-        .padding(.horizontal, FL.Space.xl)
-        .padding(.vertical, FL.Space.lg)
+        .padding(.horizontal, FL.Space.lg)
+        .padding(.vertical, FL.Space.md)
+        .frame(width: 196, alignment: .leading)
         .flGlassPanel(cornerRadius: FL.Radius.card)
     }
 
     private func readout(value: String, unit: String, label: String, tint: Color) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            HStack(alignment: .firstTextBaseline, spacing: 3) {
-                Text(value).font(FL.Font.readout).foregroundStyle(tint)
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(alignment: .firstTextBaseline, spacing: 2) {
+                Text(value)
+                    .font(.system(size: 20, weight: .semibold, design: .rounded).monospacedDigit())
+                    .foregroundStyle(tint)
                 if !unit.isEmpty {
                     Text(unit).font(FL.Font.readoutUnit).foregroundStyle(FL.textTertiary)
                 }
             }
             Text(label).font(FL.Font.micro).kerning(0.6).foregroundStyle(FL.textTertiary)
         }
+        .frame(width: 72, alignment: .leading)
     }
 }
 
@@ -464,7 +467,7 @@ private struct SourceSwitcher: View {
             if !model.hasCaptureCard {
                 HStack(alignment: .top, spacing: FL.Space.md) {
                     Image(systemName: "cable.connector.slash")
-                        .font(.system(size: 15, weight: .medium))
+                        .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(FL.warn)
                     VStack(alignment: .leading, spacing: 2) {
                         Text("未检测到采集卡").font(FL.Font.headline).foregroundStyle(FL.textPrimary)
@@ -517,9 +520,9 @@ private struct SourceRow: View {
         Button(action: action) {
             HStack(spacing: FL.Space.md) {
                 Image(systemName: item.kind.symbol)
-                    .font(.system(size: 15, weight: .medium))
+                    .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(selected ? FL.accent : FL.textSecondary)
-                    .frame(width: 38, height: 38)
+                    .frame(width: 32, height: 32)
                     .background(selected ? FL.accent.opacity(0.16) : FL.surface, in: Circle())
                 VStack(alignment: .leading, spacing: 1) {
                     Text(item.title)
@@ -534,12 +537,12 @@ private struct SourceRow: View {
                 Spacer(minLength: FL.Space.sm)
                 if selected {
                     Image(systemName: "checkmark")
-                        .font(.system(size: 13, weight: .bold))
+                        .font(.system(size: 11, weight: .bold))
                         .foregroundStyle(FL.accent)
                 }
             }
             .padding(.horizontal, FL.Space.md)
-            .frame(height: 56)
+            .frame(height: 46)
             .background(selected ? FL.surfaceHover : (hovering ? FL.surface : Color.clear),
                         in: RoundedRectangle(cornerRadius: FL.Radius.inner, style: .continuous))
             .contentShape(Rectangle())
@@ -627,7 +630,7 @@ private struct InspectorPanel: View {
                               systemImage: model.isRecording ? "stop.circle.fill" : "record.circle")
                             .font(FL.Font.headline)
                             .frame(maxWidth: .infinity)
-                            .frame(height: 40)
+                            .frame(height: 34)
                     }
                     .buttonStyle(.glassProminent)
                     .tint(model.isRecording ? FL.danger : FL.accent)
@@ -637,7 +640,7 @@ private struct InspectorPanel: View {
                         Label("截图（当前帧）", systemImage: "camera")
                             .font(FL.Font.bodyMedium)
                             .frame(maxWidth: .infinity)
-                            .frame(height: 38)
+                            .frame(height: 32)
                     }
                     .buttonStyle(.glass)
                 }
@@ -664,7 +667,7 @@ private struct InspectorPanel: View {
                         Label("运行能力自检", systemImage: "stethoscope")
                             .font(FL.Font.bodyMedium)
                             .frame(maxWidth: .infinity)
-                            .frame(height: 38)
+                            .frame(height: 32)
                     }
                     .buttonStyle(.glass)
                     Text("首次约 40 秒，之后走缓存。")
@@ -693,7 +696,7 @@ private struct InspectorPanel: View {
                 Text(detail).font(FL.Font.caption.monospacedDigit()).foregroundStyle(FL.textTertiary)
             }
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 10)
+            .padding(.vertical, 8)
             .contentShape(RoundedRectangle(cornerRadius: FL.Radius.inner, style: .continuous))
         }
         .buttonStyle(.plain)

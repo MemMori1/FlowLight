@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// FlowLight 设计系统 —— Liquid Glass（macOS 26）· 简洁大气，见 docs/UI-DESIGN.md。
+/// FlowLight 设计系统 —— Liquid Glass（macOS 26）· 简洁大气，控件整体小一档，见 docs/UI-DESIGN.md。
 /// 原则：画面最大，控件是悬浮在画面上的玻璃胶囊；能藏就藏，大字少字，大圆角多留白。
 /// 材质一律用系统 Liquid Glass（glassEffect / GlassEffectContainer），不自绘毛玻璃。
 enum FL {
@@ -17,33 +17,33 @@ enum FL {
 
     // MARK: 间距（留白放大）
     enum Space {
-        static let xs: CGFloat = 4
-        static let sm: CGFloat = 8
-        static let md: CGFloat = 12
-        static let lg: CGFloat = 16
-        static let xl: CGFloat = 24
-        static let xxl: CGFloat = 32
+        static let xs: CGFloat = 3
+        static let sm: CGFloat = 6
+        static let md: CGFloat = 10
+        static let lg: CGFloat = 12
+        static let xl: CGFloat = 18
+        static let xxl: CGFloat = 24
     }
 
     // MARK: 圆角（大圆角；胶囊用 Capsule 形状）
     enum Radius {
-        static let panel: CGFloat = 28
-        static let card: CGFloat = 24
-        static let inner: CGFloat = 16
+        static let panel: CGFloat = 22
+        static let card: CGFloat = 18
+        static let inner: CGFloat = 12
     }
 
     // MARK: 字体（大字少字；数值等宽防跳动）
     enum Font {
-        static let readout = SwiftUI.Font.system(size: 34, weight: .semibold, design: .rounded).monospacedDigit()
-        static let readoutUnit = SwiftUI.Font.system(size: 12, weight: .medium)
-        static let fps = SwiftUI.Font.system(size: 22, weight: .semibold, design: .rounded).monospacedDigit()
-        static let title = SwiftUI.Font.system(size: 20, weight: .semibold)
-        static let headline = SwiftUI.Font.system(size: 13, weight: .semibold)
-        static let body = SwiftUI.Font.system(size: 13, weight: .regular)
-        static let bodyMedium = SwiftUI.Font.system(size: 13, weight: .medium)
-        static let caption = SwiftUI.Font.system(size: 11.5, weight: .regular)
-        static let captionMedium = SwiftUI.Font.system(size: 11.5, weight: .medium)
-        static let micro = SwiftUI.Font.system(size: 10.5, weight: .semibold)
+        static let readout = SwiftUI.Font.system(size: 27, weight: .semibold, design: .rounded).monospacedDigit()
+        static let readoutUnit = SwiftUI.Font.system(size: 10.5, weight: .medium)
+        static let fps = SwiftUI.Font.system(size: 17, weight: .semibold, design: .rounded).monospacedDigit()
+        static let title = SwiftUI.Font.system(size: 16, weight: .semibold)
+        static let headline = SwiftUI.Font.system(size: 12, weight: .semibold)
+        static let body = SwiftUI.Font.system(size: 12, weight: .regular)
+        static let bodyMedium = SwiftUI.Font.system(size: 12, weight: .medium)
+        static let caption = SwiftUI.Font.system(size: 10.5, weight: .regular)
+        static let captionMedium = SwiftUI.Font.system(size: 10.5, weight: .medium)
+        static let micro = SwiftUI.Font.system(size: 9.5, weight: .semibold)
     }
 
     // MARK: 动效（玻璃的弹性）
@@ -51,11 +51,11 @@ enum FL {
     static let hoverAnimation = Animation.easeOut(duration: 0.12)
 
     enum Metric {
-        static let controlHeight: CGFloat = 44
-        static let iconButton: CGFloat = 44
-        static let panelWidth: CGFloat = 360
-        static let sourceWidth: CGFloat = 400
-        static let edge: CGFloat = 28        // chrome 离窗口边的留白
+        static let controlHeight: CGFloat = 36
+        static let iconButton: CGFloat = 36
+        static let panelWidth: CGFloat = 308
+        static let sourceWidth: CGFloat = 344
+        static let edge: CGFloat = 20        // chrome 离窗口边的留白
     }
     /// 鼠标静止多久隐藏 chrome（秒）
     static let chromeIdleSeconds: Double = 2.8
@@ -90,9 +90,9 @@ struct FLSectionHeader: View {
     var body: some View {
         HStack(spacing: FL.Space.sm) {
             Image(systemName: symbol)
-                .font(.system(size: 11, weight: .semibold))
+                .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(FL.textSecondary)
-                .frame(width: 16)
+                .frame(width: 14)
             Text(title)
                 .font(FL.Font.micro)
                 .foregroundStyle(FL.textSecondary)
