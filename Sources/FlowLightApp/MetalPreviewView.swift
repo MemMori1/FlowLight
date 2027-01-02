@@ -23,6 +23,8 @@ final class MetalPreviewView: NSView, CAMetalDisplayLinkDelegate {
     private var pipelineP010ToneMap: MTLRenderPipelineState?    // P010（10-bit）→ RGB
     private var pipelineP010Linear: MTLRenderPipelineState?     // P010 → 线性 rgba16Float（HDR）
     private var pipelineCopy16: MTLRenderPipelineState?         // rgba16Float → rgba16Float（拷贝/兜底）
+    private var pipelineFilter: MTLRenderPipelineState?         // 滤镜 → bgra8
+    private var pipelineFilter16: MTLRenderPipelineState?       // 滤镜 → rgba16Float（HDR）
     private var textureCache: CVMetalTextureCache?
     private var intermediate: MTLTexture?
     private var intermediateHDR: MTLTexture?
@@ -45,6 +47,11 @@ final class MetalPreviewView: NSView, CAMetalDisplayLinkDelegate {
     var toneMapExposure: Float = 1.0
     /// 高光峰值（nits）：软肩渐近上限，UI 可调
     var hdrPeakNits: Float = 1000
+    /// 画质滤镜（呈现层单 pass）：锐化 0...2 / Anime4K 动漫 0...1 / 去噪 0...1，0 = 关
+    var filterSharpen: Float = 0
+    var filterAnime: Float = 0
+    var filterDenoise: Float = 0
+    var filterActive: Bool { filterSharpen > 0.001 || filterAnime > 0.001 || filterDenoise > 0.001 }
 
     /// 参数/开关变化后强制下一 tick 重绘同一帧（否则 FrameKey 去重会挡住）
     func invalidate() { lastKey = nil }
@@ -143,6 +150,18 @@ final class MetalPreviewView: NSView, CAMetalDisplayLinkDelegate {
             d6.fragmentFunction = lib.makeFunction(name: "fmain_bgra")
             d6.colorAttachments[0].pixelFormat = .rgba16Float
             pipelineCopy16 = try device.makeRenderPipelineState(descriptor: d6)
+
+            let d7 = MTLRenderPipelineDescriptor()
+            d7.vertexFunction = lib.makeFunction(name: "vmain")
+            d7.fragmentFunction = lib.makeFunction(name: "fmain_filter")
+            d7.colorAttachments[0].pixelFormat = .bgra8Unorm
+            pipelineFilter = try device.makeRenderPipelineState(descriptor: d7)
+
+            let d8 = MTLRenderPipelineDescriptor()
+            d8.vertexFunction = lib.makeFunction(name: "vmain")
+            d8.fragmentFunction = lib.makeFunction(name: "fmain_filter")
+            d8.colorAttachments[0].pixelFormat = .rgba16Float
+            pipelineFilter16 = try device.makeRenderPipelineState(descriptor: d8)
         } catch {
             NSLog("FlowLight: pipeline error \(error)")
             return
@@ -262,7 +281,7 @@ final class MetalPreviewView: NSView, CAMetalDisplayLinkDelegate {
                 // 不需要放大（等比呈现尺寸 ≤ 源，或关 MetalFX）：线性转换直写 drawable，
                 // 省一次全幅 rgba16Float 中间纹理写+读（与插帧争 GPU，HDR p50 主因之一）
                 let fit = aspectFitSize(srcW: w, srcH: h, dstW: target.width, dstH: target.height)
-                let needUpscale = useMetalFX && fit.width > w && fit.height > h
+                let needUpscale = (useMetalFX && fit.width > w && fit.height > h) || filterActive
                 let inter = needUpscale ? intermediateHDRTexture(width: w, height: h) : nil
                 if needUpscale && inter == nil { /* 落回下方 bgra8 路径 */ }
                 else {
@@ -339,7 +358,7 @@ final class MetalPreviewView: NSView, CAMetalDisplayLinkDelegate {
         // 放大（且启用 MetalFX）：MetalFX Spatial → 等比尺寸
         if useMetalFX, fit.width > inTex.width, fit.height > inTex.height, let up = upscaler {
             // fit 正好铺满 drawable（宽高比一致，如全屏）：直写 drawable，省一次拷贝
-            if fit.width == target.width, fit.height == target.height,
+            if !filterActive, fit.width == target.width, fit.height == target.height,
                up.encode(input: inTex, output: target, in: cb) {
                 metalFXFrames += 1
                 if !hdrChainLabel.contains("MetalFX") { hdrChainLabel += " · MetalFX" }
@@ -396,7 +415,10 @@ final class MetalPreviewView: NSView, CAMetalDisplayLinkDelegate {
 
     private func blit(_ src: MTLTexture, into target: MTLTexture, cb: MTLCommandBuffer) {
         guard let pipelineBGRA else { return }
-        let pipe = target.pixelFormat == .rgba16Float ? (pipelineCopy16 ?? pipelineBGRA) : pipelineBGRA
+        let isHDR = target.pixelFormat == .rgba16Float
+        let filterPipe = isHDR ? pipelineFilter16 : pipelineFilter
+        let useFilter = filterActive && filterPipe != nil
+        let pipe = useFilter ? filterPipe! : (isHDR ? (pipelineCopy16 ?? pipelineBGRA) : pipelineBGRA)
         let rpd = MTLRenderPassDescriptor()
         rpd.colorAttachments[0].texture = target
         rpd.colorAttachments[0].loadAction = .clear   // 等比黑边
@@ -406,6 +428,10 @@ final class MetalPreviewView: NSView, CAMetalDisplayLinkDelegate {
         enc.setViewport(aspectFitViewport(srcW: src.width, srcH: src.height, dst: target))
         enc.setRenderPipelineState(pipe)
         enc.setFragmentTexture(src, index: 0)
+        if useFilter {
+            var params = SIMD4<Float>(filterSharpen, filterAnime, filterDenoise, 0)
+            enc.setFragmentBytes(&params, length: MemoryLayout<SIMD4<Float>>.size, index: 0)
+        }
         enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         enc.endEncoding()
     }

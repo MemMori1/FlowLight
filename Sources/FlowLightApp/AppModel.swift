@@ -108,6 +108,14 @@ final class AppModel: ObservableObject {
     var onCodec: ((String) -> Void)?
     var onAudioOffset: ((Int) -> Void)?
     var onHDRParams: (() -> Void)?
+    /// 画质滤镜：锐化 / Anime4K 动漫 / 去噪（开关+强度，滑杆实时生效）
+    @Published var sharpenEnabled: Bool = false { didSet { if !suppress { onFilterParams?() } } }
+    @Published var sharpenStrength: Double = 0.6 { didSet { if !suppress { onFilterParams?() } } }
+    @Published var animeEnabled: Bool = false { didSet { if !suppress { onFilterParams?() } } }
+    @Published var animeStrength: Double = 0.7 { didSet { if !suppress { onFilterParams?() } } }
+    @Published var denoiseEnabled: Bool = false { didSet { if !suppress { onFilterParams?() } } }
+    @Published var denoiseStrength: Double = 0.5 { didSet { if !suppress { onFilterParams?() } } }
+    var onFilterParams: (() -> Void)?
     var onToggleRecord: (() -> Void)?
     var onScreenshot: (() -> Void)?
     var onSelfCheck: (() -> Void)?

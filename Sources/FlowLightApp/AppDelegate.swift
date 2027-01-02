@@ -97,6 +97,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             model.hdrWhiteNits = settings.hdr.whiteNits
             model.hdrPeakNits = settings.hdr.peakNits
             model.hdrExposure = settings.hdr.exposure
+            model.sharpenEnabled = settings.filters.sharpenEnabled
+            model.sharpenStrength = settings.filters.sharpenStrength
+            model.animeEnabled = settings.filters.animeEnabled
+            model.animeStrength = settings.filters.animeStrength
+            model.denoiseEnabled = settings.filters.denoiseEnabled
+            model.denoiseStrength = settings.filters.denoiseStrength
             model.preferHDR = settings.preferHDR
             model.audioEnabled = settings.audio.enabled
             model.recordBitrate = settings.recording.bitrateMbps
@@ -116,6 +122,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         preview.toneMapWhiteNits = Float(model.hdrWhiteNits)
         preview.toneMapExposure = Float(model.hdrExposure)
         preview.hdrPeakNits = Float(model.hdrPeakNits)
+        // 冒烟覆盖：FL_FILTER=sharpen:0.8,anime:0.7,denoise:0.5（不落盘）
+        if let raw = env0["FL_FILTER"] {
+            model.setWithoutCallbacks {
+                for part in raw.split(separator: ",") {
+                    let kv = part.split(separator: ":")
+                    guard kv.count == 2, let v = Double(kv[1]) else { continue }
+                    switch kv[0] {
+                    case "sharpen": model.sharpenEnabled = true; model.sharpenStrength = v
+                    case "anime": model.animeEnabled = true; model.animeStrength = v
+                    case "denoise": model.denoiseEnabled = true; model.denoiseStrength = v
+                    default: break
+                    }
+                }
+            }
+            NSLog("FlowLight: FL_FILTER=%@（冒烟覆盖）", raw)
+        }
+        applyFiltersToPreview()
         wireModel()
 
         window.makeKeyAndOrderFront(nil)
@@ -227,6 +250,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             preview.invalidate()
             saveSettings()
         }
+        model.onFilterParams = { [weak self] in
+            guard let self else { return }
+            applyFiltersToPreview()
+            preview.invalidate()
+            saveSettings()
+        }
         model.onRecordSource = { [weak self] raw in
             self?.coordinator.recordSource = raw == "display" ? .display : .capture
             self?.saveSettings()
@@ -312,6 +341,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.currentProfileName = profileNameBySourceID[selectedSourceID] ?? ""
     }
 
+    private func applyFiltersToPreview() {
+        preview.filterSharpen = model.sharpenEnabled ? Float(model.sharpenStrength) : 0
+        preview.filterAnime = model.animeEnabled ? Float(model.animeStrength) : 0
+        preview.filterDenoise = model.denoiseEnabled ? Float(model.denoiseStrength) : 0
+    }
+
     private func currentProfileFromModel(name: String) -> SourceProfile {
         var prof = SourceProfile()
         prof.name = name
@@ -324,6 +359,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         prof.codec = model.codec
         prof.recordSource = model.recordSource
         prof.audioOffsetMs = model.audioOffset
+        prof.filters = FilterSettings()
+        prof.filters.sharpenEnabled = model.sharpenEnabled
+        prof.filters.sharpenStrength = model.sharpenStrength
+        prof.filters.animeEnabled = model.animeEnabled
+        prof.filters.animeStrength = model.animeStrength
+        prof.filters.denoiseEnabled = model.denoiseEnabled
+        prof.filters.denoiseStrength = model.denoiseStrength
         return prof
     }
 
@@ -363,6 +405,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         preview.toneMapWhiteNits = Float(model.hdrWhiteNits)
         preview.toneMapExposure = Float(model.hdrExposure)
         preview.hdrPeakNits = Float(model.hdrPeakNits)
+        model.setWithoutCallbacks {
+            model.sharpenEnabled = prof.filters.sharpenEnabled
+            model.sharpenStrength = prof.filters.sharpenStrength
+            model.animeEnabled = prof.filters.animeEnabled
+            model.animeStrength = prof.filters.animeStrength
+            model.denoiseEnabled = prof.filters.denoiseEnabled
+            model.denoiseStrength = prof.filters.denoiseStrength
+        }
+        applyFiltersToPreview()
         preview.invalidate()
         if model.codec != prof.codec { model.codec = prof.codec }
         if model.recordSource != prof.recordSource { model.recordSource = prof.recordSource }
@@ -752,6 +803,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         settings.preferHDR = model.preferHDR
         settings.audio.enabled = model.audioEnabled
         settings.recording.bitrateMbps = model.recordBitrate
+        if ProcessInfo.processInfo.environment["FL_FILTER"] == nil {
+            settings.filters.sharpenEnabled = model.sharpenEnabled
+            settings.filters.sharpenStrength = model.sharpenStrength
+            settings.filters.animeEnabled = model.animeEnabled
+            settings.filters.animeStrength = model.animeStrength
+            settings.filters.denoiseEnabled = model.denoiseEnabled
+            settings.filters.denoiseStrength = model.denoiseStrength
+        }
         settings.profileAutoApply = model.profileAutoApply
         settings.shortcuts.globalEnabled = model.globalHotkeysEnabled
         updateCurrentProfileIfExists()

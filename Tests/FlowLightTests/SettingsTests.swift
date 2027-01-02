@@ -109,6 +109,20 @@ extension SettingsTests {
         XCTAssertEqual(s.shortcuts.bindings["interp"]?.display, "⌥⌘I")
         XCTAssertEqual(s.shortcuts.bindings.count, 4)
     }
+    func testFiltersRoundTripAndOldJSONDefaults() throws {
+        var s = AppSettings.default
+        s.filters.animeEnabled = true; s.filters.animeStrength = 0.9
+        s.filters.sharpenEnabled = true; s.filters.sharpenStrength = 1.2
+        var prof = SourceProfile(); prof.filters = s.filters
+        s.sourceProfiles["window-app:infuse"] = prof
+        let back = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(s))
+        XCTAssertEqual(back, s)
+        XCTAssertTrue(back.filters.anyEnabled)
+        let old = try JSONDecoder().decode(AppSettings.self,
+            from: Data(#"{"schemaVersion":1}"#.utf8))
+        XCTAssertEqual(old.filters, FilterSettings())
+        XCTAssertFalse(old.filters.anyEnabled)
+    }
     func testProfileKeyByApp() {
         XCTAssertEqual(SourceProfile.key(sourceID: "window:42", appName: "Infuse"), "window-app:infuse")
         XCTAssertEqual(SourceProfile.key(sourceID: "uvc:abc", appName: nil), "uvc:abc")

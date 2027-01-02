@@ -121,4 +121,75 @@ fragment float4 fmain_p010_linear(VOut in [[stage_in]],
     o = flSoftShoulder(o, max(1.05, peakNits / max(1.0, whiteNits)));
     return float4(o, 1.0);
 }
+
+// 画质滤镜（呈现层单 pass，9 采样）：去噪（边缘保持双边）+ 亮度锐化 + Anime4K 风格动漫增强
+// （线条压暗/收细、平坦色块净化、轻饱和）。params = (sharpen 0..2, anime 0..1, denoise 0..1, -)
+// 只动亮度做锐化避免彩边；HDR 线性路径同样适用（值可 >1，只钳下限）。
+static inline float flLuma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
+
+fragment float4 fmain_filter(VOut in [[stage_in]],
+                             texture2d<float> tex [[texture(0)]],
+                             constant float4 &params [[buffer(0)]]) {
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    float2 texel = 1.0 / float2(tex.get_width(), tex.get_height());
+    float sharpen = params.x, anime = params.y, denoise = params.z;
+
+    float3 c  = tex.sample(s, in.uv).rgb;
+    float3 n  = tex.sample(s, in.uv + float2(0, -texel.y)).rgb;
+    float3 so = tex.sample(s, in.uv + float2(0,  texel.y)).rgb;
+    float3 w  = tex.sample(s, in.uv + float2(-texel.x, 0)).rgb;
+    float3 e  = tex.sample(s, in.uv + float2( texel.x, 0)).rgb;
+    float3 nw = tex.sample(s, in.uv + float2(-texel.x, -texel.y)).rgb;
+    float3 ne = tex.sample(s, in.uv + float2( texel.x, -texel.y)).rgb;
+    float3 sw = tex.sample(s, in.uv + float2(-texel.x,  texel.y)).rgb;
+    float3 se = tex.sample(s, in.uv + float2( texel.x,  texel.y)).rgb;
+
+    float lc = flLuma(c);
+    float ln = flLuma(n), ls = flLuma(so), lw = flLuma(w), le = flLuma(e);
+    float lnw = flLuma(nw), lne = flLuma(ne), lsw = flLuma(sw), lse = flLuma(se);
+    float blurL = (ln + ls + lw + le) * 0.25;
+    float3 blurC = (n + so + w + e) * 0.25;
+
+    // 双边平滑（去噪 / 动漫平坦区净化共用）：亮度差越大权重越低，边缘不糊
+    float sigma = 0.08 + 0.10 * denoise;
+    float3 bSum = c; float wSum = 1.0;
+    float3 nb[8] = {n, so, w, e, nw, ne, sw, se};
+    float nl[8] = {ln, ls, lw, le, lnw, lne, lsw, lse};
+    for (int i = 0; i < 8; i++) {
+        float d = (nl[i] - lc) / sigma;
+        float wt = exp(-d * d) * (i < 4 ? 1.0 : 0.6);
+        bSum += nb[i] * wt; wSum += wt;
+    }
+    float3 smoothC = bSum / wSum;
+
+    float3 outc = c;
+    if (denoise > 0.001) outc = mix(outc, smoothC, denoise * 0.85);
+
+    // Sobel 梯度（动漫线条检测）
+    float gx = (lne + 2.0 * le + lse) - (lnw + 2.0 * lw + lsw);
+    float gy = (lsw + 2.0 * ls + lse) - (lnw + 2.0 * ln + lne);
+    float grad = length(float2(gx, gy));
+    float edge = smoothstep(0.06, 0.45, grad);
+
+    if (anime > 0.001) {
+        // 平坦区净化：非边缘处向双边平滑靠拢，色块更干净（Anime4K restore 的观感）
+        outc = mix(outc, smoothC, anime * 0.55 * (1.0 - edge));
+        // 线条压暗收细：边缘上比周围暗的像素（线条本体）再压暗，亮侧轻提
+        float darkSide = smoothstep(0.0, 0.12, blurL - lc);
+        float brightSide = smoothstep(0.0, 0.12, lc - blurL);
+        outc *= 1.0 - anime * edge * darkSide * 0.38;
+        outc += anime * edge * brightSide * 0.05;
+        // 轻饱和（动漫色彩更透）
+        float l = flLuma(outc);
+        outc = mix(float3(l), outc, 1.0 + anime * 0.14);
+    }
+
+    // 亮度锐化（通用 + 动漫额外一份），钳制光晕幅度防白边
+    float amount = sharpen + anime * 0.9;
+    if (amount > 0.001) {
+        float detail = clamp(lc - blurL, -0.18, 0.18);
+        outc += detail * amount;
+    }
+    return float4(max(outc, 0.0), 1.0);
+}
 """

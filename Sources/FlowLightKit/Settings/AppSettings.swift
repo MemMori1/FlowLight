@@ -32,6 +32,31 @@ public struct UpscaleSettings: Codable, Sendable, Equatable {
     public init() {}
 }
 
+/// 画质滤镜：通用锐化 / Anime4K 动漫增强 / 去噪（预览呈现层单 pass，强度可调）。
+public struct FilterSettings: Codable, Sendable, Equatable {
+    public var sharpenEnabled: Bool = false
+    public var sharpenStrength: Double = 0.6     // 0...2
+    public var animeEnabled: Bool = false
+    public var animeStrength: Double = 0.7       // 0...1
+    public var denoiseEnabled: Bool = false
+    public var denoiseStrength: Double = 0.5     // 0...1
+    public init() {}
+    public var anyEnabled: Bool { sharpenEnabled || animeEnabled || denoiseEnabled }
+    private enum CodingKeys: String, CodingKey {
+        case sharpenEnabled, sharpenStrength, animeEnabled, animeStrength,
+             denoiseEnabled, denoiseStrength
+    }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        sharpenEnabled = try c.decodeIfPresent(Bool.self, forKey: .sharpenEnabled) ?? false
+        sharpenStrength = try c.decodeIfPresent(Double.self, forKey: .sharpenStrength) ?? 0.6
+        animeEnabled = try c.decodeIfPresent(Bool.self, forKey: .animeEnabled) ?? false
+        animeStrength = try c.decodeIfPresent(Double.self, forKey: .animeStrength) ?? 0.7
+        denoiseEnabled = try c.decodeIfPresent(Bool.self, forKey: .denoiseEnabled) ?? false
+        denoiseStrength = try c.decodeIfPresent(Double.self, forKey: .denoiseStrength) ?? 0.5
+    }
+}
+
 public struct AudioSettings: Codable, Sendable, Equatable {
     public var enabled: Bool = true
     public var offsetMs: Int = 0
@@ -131,10 +156,11 @@ public struct SourceProfile: Codable, Sendable, Equatable {
     public var codec: String = "hevc"
     public var recordSource: String = "capture"
     public var audioOffsetMs: Int = 0
+    public var filters = FilterSettings()
     public init() {}
     private enum CodingKeys: String, CodingKey {
         case name, interpolationMode, metalFX, toneMapHDR, hdrWhiteNits, hdrPeakNits,
-             hdrExposure, codec, recordSource, audioOffsetMs
+             hdrExposure, codec, recordSource, audioOffsetMs, filters
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -148,6 +174,7 @@ public struct SourceProfile: Codable, Sendable, Equatable {
         codec = try c.decodeIfPresent(String.self, forKey: .codec) ?? "hevc"
         recordSource = try c.decodeIfPresent(String.self, forKey: .recordSource) ?? "capture"
         audioOffsetMs = try c.decodeIfPresent(Int.self, forKey: .audioOffsetMs) ?? 0
+        filters = try c.decodeIfPresent(FilterSettings.self, forKey: .filters) ?? FilterSettings()
     }
     /// 配置文件键：窗口源按应用名（同应用不同窗口共用一套），其余按源 id。
     public static func key(sourceID: String, appName: String?) -> String {
@@ -171,6 +198,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
     public var hdr = HDRSettings()
     public var interpolation = InterpolationSettings()
     public var upscale = UpscaleSettings()
+    public var filters = FilterSettings()
     public var audio = AudioSettings()
     public var recording = RecordingSettings()
     public var display = DisplaySettings()
@@ -186,7 +214,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
 
     // 逐字段 decodeIfPresent：新字段缺失（旧 settings.json）用默认，不丢整份设置
     private enum CodingKeys: String, CodingKey {
-        case schemaVersion, showHUD, preferHDR, hdr, interpolation, upscale, audio,
+        case schemaVersion, showHUD, preferHDR, hdr, interpolation, upscale, filters, audio,
              recording, display, shortcuts, advanced, deviceProfiles, sourceProfiles, profileAutoApply
     }
     public init(from decoder: Decoder) throws {
@@ -197,6 +225,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
         hdr = try c.decodeIfPresent(HDRSettings.self, forKey: .hdr) ?? HDRSettings()
         interpolation = try c.decodeIfPresent(InterpolationSettings.self, forKey: .interpolation) ?? InterpolationSettings()
         upscale = try c.decodeIfPresent(UpscaleSettings.self, forKey: .upscale) ?? UpscaleSettings()
+        filters = try c.decodeIfPresent(FilterSettings.self, forKey: .filters) ?? FilterSettings()
         audio = try c.decodeIfPresent(AudioSettings.self, forKey: .audio) ?? AudioSettings()
         recording = try c.decodeIfPresent(RecordingSettings.self, forKey: .recording) ?? RecordingSettings()
         display = try c.decodeIfPresent(DisplaySettings.self, forKey: .display) ?? DisplaySettings()

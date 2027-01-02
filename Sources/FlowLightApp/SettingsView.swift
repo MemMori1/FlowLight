@@ -12,6 +12,7 @@ struct SettingsView: View {
         TabView(selection: $tab) {
             Tab("插帧", systemImage: "film.stack", value: "interp") { interpTab }
             Tab("超分", systemImage: "wand.and.stars", value: "upscale") { upscaleTab }
+            Tab("滤镜", systemImage: "camera.filters", value: "filters") { filtersTab }
             Tab("HDR", systemImage: "sun.max", value: "hdr") { hdrTab }
             Tab("录制", systemImage: "record.circle", value: "record") { recordTab }
             Tab("音频", systemImage: "speaker.wave.2", value: "audio") { audioTab }
@@ -58,6 +59,39 @@ struct SettingsView: View {
                 Text("预览像素大于源时真放大，等比呈现不拉伸；不需要放大时直写不绕路。")
                     .font(.caption).foregroundStyle(.secondary)
                 LabeledContent("呈现链路", value: model.hdrChain)
+            }
+        }
+    }
+
+    private var filtersTab: some View {
+        grouped {
+            Section("锐化") {
+                Toggle("启用锐化", isOn: $model.sharpenEnabled)
+                    .toggleStyle(.switch).controlSize(.mini)
+                sliderRow("强度", $model.sharpenStrength, 0...2, 0.05,
+                          String(format: "%.2f", model.sharpenStrength))
+                Text("通用亮度锐化，只动亮度不产生彩边；电影和游戏都适用。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Section("Anime4K 动漫") {
+                Toggle("启用动漫增强", isOn: $model.animeEnabled)
+                    .toggleStyle(.switch).controlSize(.mini)
+                sliderRow("强度", $model.animeStrength, 0...1, 0.05,
+                          String(format: "%.2f", model.animeStrength))
+                Text("线条压暗收细、平坦色块净化、轻饱和，看动漫时开；真人画面别开。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Section("去噪") {
+                Toggle("启用去噪", isOn: $model.denoiseEnabled)
+                    .toggleStyle(.switch).controlSize(.mini)
+                sliderRow("强度", $model.denoiseStrength, 0...1, 0.05,
+                          String(format: "%.2f", model.denoiseStrength))
+                Text("边缘保持平滑，压低清片源的噪点和压缩块；开太高会糊。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Section {
+                Text("滤镜在呈现层单 pass 完成，随配置文件按源保存（动漫源开 Anime4K、电影源只开锐化）。")
+                    .font(.caption).foregroundStyle(.secondary)
             }
         }
     }
