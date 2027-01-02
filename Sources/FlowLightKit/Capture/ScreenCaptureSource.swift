@@ -67,21 +67,27 @@ public final class ScreenCaptureSource: NSObject, CaptureSource, SCStreamOutput,
         cfg.showsCursor = false
         cfg.scalesToFit = false
         cfg.colorSpaceName = CGColorSpace.sRGB
-        let filter = SCContentFilter(display: display, excludingWindows: [])
-        let stream = SCStream(filter: filter, configuration: cfg, delegate: self)
-        do {
-            try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
-        } catch {
-            throw FLError.captureStartFailed("addStreamOutput: \(error.localizedDescription)")
-        }
-        self.stream = stream
         currentFormat = format
+        // 排除自身应用：全屏时显示器源若把 FlowLight 自己采进来会反馈套娃、帧率崩坏。
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        let display = self.display
         Task { [weak self] in
+            guard let self else { return }
+            let content: SCShareableContent? = await withCheckedContinuation { cont in
+                SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: false) { c, _ in
+                    cont.resume(returning: c)
+                }
+            }
+            let ownApps = (content?.applications ?? []).filter { $0.processID == ownPID }
+            let filter = SCContentFilter(display: display, excludingApplications: ownApps, exceptingWindows: [])
+            let stream = SCStream(filter: filter, configuration: cfg, delegate: self)
             do {
+                try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: self.queue)
+                self.stream = stream
                 try await stream.startCapture()
-                self?.onEvent?(.started)
+                self.onEvent?(.started)
             } catch {
-                self?.onEvent?(.error(.captureStartFailed("startCapture: \(error.localizedDescription)")))
+                self.onEvent?(.error(.captureStartFailed("startCapture: \(error.localizedDescription)")))
             }
         }
     }

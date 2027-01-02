@@ -109,6 +109,8 @@ final class AppModel: ObservableObject {
     var onToggleRecord: (() -> Void)?
     var onScreenshot: (() -> Void)?
     var onSelfCheck: (() -> Void)?
+    var onToggleFullscreen: (() -> Void)?
+    @Published var isFullscreen = false
 
     /// 程序化赋值时不触发回调。
     var suppress = false

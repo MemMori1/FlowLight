@@ -4,6 +4,14 @@ import FlowLightKit
 import ScreenCaptureKit
 import SwiftUI
 
+/// 拦截系统原生全屏（绿色按钮 / ⌃⌘F）：原生全屏把 FlowLight 搬进独立桌面空间，
+/// 源窗口留在旧空间被系统节流渲染，ScreenCaptureKit 只剩 idle/suspended 帧，
+/// 入帧掉到个位数。改走同空间沉浸式全屏（见 AppDelegate.toggleFullScreen）。
+final class FlowLightWindow: NSWindow {
+    var onToggleFullscreen: (() -> Void)?
+    override func toggleFullScreen(_ sender: Any?) { onToggleFullscreen?() }
+}
+
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var window: NSWindow!
@@ -25,6 +33,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var lastCapabilityJSON: Data?
     private var pipWindow: NSWindow?
     private var settings = AppSettings.default
+    // 同空间沉浸式全屏状态（不用原生全屏空间，防源窗口离屏节流）
+    private var immersiveFullscreen = false
+    private var savedWindowFrame: NSRect?
+    private var savedPresentationOptions: NSApplication.PresentationOptions = []
     private var settingsURL: URL {
         let fm = FileManager.default
         let base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -54,7 +66,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 rect = NSRect(x: 0, y: 0, width: w, height: h)
             }
         }
-        window = NSWindow(contentRect: rect,
+        window = FlowLightWindow(contentRect: rect,
                           styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                           backing: .buffered, defer: false)
         window.title = "FlowLight"
@@ -64,7 +76,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         window.isMovableByWindowBackground = false
         window.minSize = NSSize(width: 960, height: 600)
         window.center()
-        window.collectionBehavior.insert(.fullScreenPrimary)
+        // 禁用原生全屏空间：源窗口与 FlowLight 必须同空间，否则采集被节流到个位数帧。
+        window.collectionBehavior.insert(.fullScreenNone)
+        (window as? FlowLightWindow)?.onToggleFullscreen = { [weak self] in self?.toggleFullScreen() }
         preview = MetalPreviewView(frame: NSRect(x: 0, y: 0, width: 800, height: 450))
         window.contentView = NSHostingView(rootView: RootView(model: model, preview: preview))
         model.setWithoutCallbacks {
@@ -213,6 +227,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.onToggleRecord = { [weak self] in self?.toggleRecording() }
         model.onScreenshot = { [weak self] in self?.screenshot() }
         model.onSelfCheck = { [weak self] in self?.runSelfCheck() }
+        model.onToggleFullscreen = { [weak self] in self?.toggleFullScreen() }
     }
 
     private func selectSource(_ id: String) {
@@ -700,9 +715,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         saveSettings()
     }
 
+    /// 同空间沉浸式全屏：无边框铺满当前显示器 + 隐藏菜单栏/Dock，
+    /// 不进原生全屏空间。源窗口（Infuse 等）留在同一空间被遮挡，
+    /// desktopIndependentWindow 采集照常满帧；原生全屏则源离屏被节流。
     @objc private func toggleFullScreen() {
-        window.toggleFullScreen(nil)
-        NSCursor.setHiddenUntilMouseMoves(true)
+        if immersiveFullscreen {
+            immersiveFullscreen = false
+            model.isFullscreen = false
+            NSApp.presentationOptions = savedPresentationOptions
+            window.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
+            window.titlebarAppearsTransparent = true
+            window.titleVisibility = .hidden
+            window.level = .normal
+            window.hasShadow = true
+            if let f = savedWindowFrame { window.setFrame(f, display: true, animate: true) }
+            window.makeKeyAndOrderFront(nil)
+            ScreenPermissionDiagnostics.log("immersiveFullscreen exit")
+        } else {
+            guard let screen = window.screen ?? NSScreen.main else { return }
+            immersiveFullscreen = true
+            model.isFullscreen = true
+            savedWindowFrame = window.frame
+            savedPresentationOptions = NSApp.presentationOptions
+            window.styleMask = [.borderless, .resizable]
+            window.level = .mainMenu + 1
+            window.hasShadow = false
+            window.setFrame(screen.frame, display: true, animate: true)
+            NSApp.presentationOptions = [.hideDock, .hideMenuBar, .disableAppleMenu]
+            window.makeKeyAndOrderFront(nil)
+            NSCursor.setHiddenUntilMouseMoves(true)
+            ScreenPermissionDiagnostics.log("immersiveFullscreen enter screen=\(Int(screen.frame.width))x\(Int(screen.frame.height)) scale=\(screen.backingScaleFactor)")
+        }
+        refreshWindows()
     }
 
     @objc private func toggleMetalFX() {

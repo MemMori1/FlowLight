@@ -88,6 +88,7 @@ struct RootView: View {
                 Button("") {
                     if showSourceSwitcher { showSourceSwitcher = false }
                     else if showPanel { withAnimation(chromeAnim) { showPanel = false } }
+                    else if model.isFullscreen { model.onToggleFullscreen?() }
                 }
                 .keyboardShortcut(.escape, modifiers: [])
             }
@@ -173,9 +174,11 @@ struct RootView: View {
                                 help: "控制面板（⌘.）", active: showPanel) {
                     withAnimation(chromeAnim) { showPanel.toggle() }
                 }
-                GlassIconButton(symbol: "arrow.up.left.and.arrow.down.right",
-                                help: "全屏（⌃⌘F）", active: false) {
-                    NSApp.keyWindow?.toggleFullScreen(nil)
+                GlassIconButton(symbol: model.isFullscreen
+                                    ? "arrow.down.right.and.arrow.up.left"
+                                    : "arrow.up.left.and.arrow.down.right",
+                                help: "全屏（⌥⌘F / Esc 退出）", active: model.isFullscreen) {
+                    model.onToggleFullscreen?()
                 }
             }
         }

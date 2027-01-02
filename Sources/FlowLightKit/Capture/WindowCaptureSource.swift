@@ -89,6 +89,10 @@ public final class WindowCaptureSource: NSObject, CaptureSource, SCStreamOutput,
     private var nextID: UInt64 = 1
     private var interruptedNotified = false
     private var sizeMismatchLogged = false
+    // SCK 帧状态计数（全屏节流诊断）：complete/idle/blank/suspended 每 5 秒落日志。
+    // 原生全屏空间里源窗口离屏时 complete 骤降、idle/suspended 占满，即入帧个位数真凶。
+    private var statusCounts: [String: Int] = [:]
+    private var lastStatusLogAt = Date()
     private let queue = DispatchQueue(label: "flowlight.capture.window", qos: .userInteractive)
 
     public init(window: SCWindow) {
@@ -224,6 +228,12 @@ public final class WindowCaptureSource: NSObject, CaptureSource, SCStreamOutput,
         if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
            let raw = attachments.first?[SCStreamFrameInfo.status] as? Int,
            let status = SCFrameStatus(rawValue: raw) {
+            statusCounts["\(status)", default: 0] += 1
+            if Date().timeIntervalSince(lastStatusLogAt) >= 5 {
+                lastStatusLogAt = Date()
+                ScreenPermissionDiagnostics.log("windowCapture status/5s \(statusCounts) src=\(displayName)")
+                statusCounts.removeAll()
+            }
             switch status {
             case .complete, .started:
                 interruptedNotified = false

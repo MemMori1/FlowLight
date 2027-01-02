@@ -49,6 +49,12 @@ final class PipelineCoordinator {
     private var currentPlanSourceFPS: Double = 0
     private var currentPlanTargetFPS: Double = 0
     private var lastRateReplanAt: Double = 0
+    // 入/出帧滑动窗口速率（旧版累计平均：全屏卡住后数字慢慢掉、恢复也看不出）
+    private var rateWindowAt: Double = 0
+    private var rateWindowUnique: UInt64 = 0
+    private var rateWindowPresented: UInt64 = 0
+    private var windowedInFPS: Double = 0
+    private var windowedOutFPS: Double = 0
 
     // FR-14 设备档案 / 插帧参数；FR-21 录制源
     var formatPreference: ((String) -> String?)?
@@ -440,9 +446,9 @@ final class PipelineCoordinator {
         st.cpuPercent = ProcessMetrics.cpuPercent()
         st.memoryMB = ProcessMetrics.footprintMB()
         if let s = scheduler?.snapshot() {
-            let elapsed = max(0.001, MonotonicClock.now() - startTime)
-            st.inFPS = Double(s.submitted - s.duplicates) / elapsed   // 唯一帧率（重复帧不算入帧）
-            st.outFPS = Double(s.presented) / elapsed
+            updateWindowedRates(s)
+            st.inFPS = windowedInFPS   // 唯一帧率滑动窗口（重复帧不算入帧）
+            st.outFPS = windowedOutFPS
             st.interpP50Ms = s.interpP50Ms
             st.dropped = s.droppedLate
             st.repeated = s.repeated
@@ -450,13 +456,30 @@ final class PipelineCoordinator {
         return st
     }
 
+    /// 滑动窗口速率：每 ≥0.5s 用增量算一次，EMA 平滑；源切换计数回退时重置。
+    private func updateWindowedRates(_ s: PresentationScheduler.Stats) {
+        let now = MonotonicClock.now()
+        let unique = s.submitted - s.duplicates
+        if rateWindowAt == 0 || unique < rateWindowUnique || s.presented < rateWindowPresented {
+            rateWindowAt = now; rateWindowUnique = unique; rateWindowPresented = s.presented
+            return
+        }
+        let dt = now - rateWindowAt
+        guard dt >= 0.5 else { return }
+        let inRate = Double(unique - rateWindowUnique) / dt
+        let outRate = Double(s.presented - rateWindowPresented) / dt
+        windowedInFPS = windowedInFPS == 0 ? inRate : windowedInFPS * 0.5 + inRate * 0.5
+        windowedOutFPS = windowedOutFPS == 0 ? outRate : windowedOutFPS * 0.5 + outRate * 0.5
+        rateWindowAt = now; rateWindowUnique = unique; rateWindowPresented = s.presented
+    }
+
     // MARK: - HUD 文本
 
     func hudText(presented: UInt64, metalFX: UInt64, gpuMs: Double = 0, presentP50: Double = 0) -> String {
         guard let s = scheduler?.snapshot() else { return "\(sourceLabel) · \(modeLabel)" }
-        let elapsed = max(0.001, MonotonicClock.now() - startTime)
-        let inFPS = Double(s.submitted - s.duplicates) / elapsed
-        let outFPS = Double(s.presented) / elapsed
+        updateWindowedRates(s)
+        let inFPS = windowedInFPS
+        let outFPS = windowedOutFPS
         let audioState = audio == nil ? "关" : "开"
         let base = String(format: "%@\n%@ · %@ · 显示 %.0fHz · MetalFX %llu · 音频 %@\n入 %.0f / 出 %.0f fps · 插帧 p50 %.1fms · 丢 %llu · 重复 %llu\nGPU %.1fms · CPU %.0f%% · 内存 %.0fMB · 呈现延迟(超Δ) p50 %.1fms",
                           sourceLabel, modeLabel, planLabel, displayHz, metalFX, audioState,
