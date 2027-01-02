@@ -57,6 +57,17 @@ public struct SourceRateEstimator: Sendable {
         return nil
     }
 
+    /// 唯一帧平均间隔（窗口跨度 / 间隔数）。调度器理想网格必须用均值：
+    /// 24fps 内容以 30Hz 采集网格投递时唯一帧 dt 是 33/33/66ms 交替，
+    /// EMA 被 33ms 主导而偏低（约 38ms），网格每对落后真实时间约 4ms、
+    /// 漂移累积吃掉首槽余量，插帧槽出生就过期被丢（2027-01-02 实测
+    /// 3×72fps dropped 223/12s、出帧远低于目标）。均值则准确等于 41.7ms。
+    public var meanInterval: Double? {
+        guard uniqueTimes.count >= 30, let first = uniqueTimes.first,
+              let last = uniqueTimes.last, last > first else { return nil }
+        return (last - first) / Double(uniqueTimes.count - 1)
+    }
+
     /// 最近 ≥1.5 秒窗口内的唯一帧率估计；样本不足返回 nil。
     func currentEstimate(now: Double) -> Double? {
         guard uniqueTimes.count >= 30, let first = uniqueTimes.first else { return nil }

@@ -54,3 +54,17 @@ final class PhaseMathTests: XCTestCase {
         XCTAssertEqual(dr - 1.0 / 50.0 + 1.0 / 160.0, 0.032, accuracy: 1e-9)
     }
 }
+
+extension PhaseMathTests {
+    func testBackendHeadroom2x() {
+        // MetalFlow 大源 p50 25.3ms：24fps 2× 首槽余量须 ≥36ms（旧版 Δ/2=20.8ms 必然过期）
+        let d = PhaseMath.delay(sourceFPS: 23.976, ratio: 2, headroom: PhaseMath.metalFlowHeadroom)
+        XCTAssertEqual(d - 1.0 / 23.976 + 0.5 / 23.976, 0.046, accuracy: 1e-9)
+        // LLFI 30fps 2×：Δ/2=16.7ms 已够 16ms 余量，延迟保持 Δ 不白加
+        XCTAssertEqual(PhaseMath.delay(sourceFPS: 30, ratio: 2, headroom: PhaseMath.llfiHeadroom),
+                       1.0 / 30.0, accuracy: 1e-9)
+        // 直通不加延迟
+        XCTAssertEqual(PhaseMath.delay(sourceFPS: 24, ratio: 1, headroom: PhaseMath.metalFlowHeadroom),
+                       1.0 / 24.0, accuracy: 1e-9)
+    }
+}

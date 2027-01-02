@@ -41,6 +41,7 @@ final class PipelineCoordinator {
     private var watchdogRestart = false      // 本次重启是看门狗触发的（不要重置 degradeLevel）
     private var lastDegradeAt: Double = 0
     private var watchdogGate = WatchdogGate()
+    private var recoveryGate = RecoveryGate()
     private var currentPlanPassthrough = true
     private var restartAction: (() -> Void)?
     /// 实测真实源帧率（唯一帧率吸附标准值，如电影源 23.976 而非窗口名义 30）。
@@ -55,6 +56,11 @@ final class PipelineCoordinator {
     private var rateWindowPresented: UInt64 = 0
     private var windowedInFPS: Double = 0
     private var windowedOutFPS: Double = 0
+    // 管线统计落日志（每 10 秒一行，排查丢帧/降级时看真实出帧与丢弃构成）
+    private var lastStatsLogAt: Double = 0
+    private var lastLogPresented: UInt64 = 0
+    private var lastLogDropped: UInt64 = 0
+    private var lastLogUnique: UInt64 = 0
 
     // FR-14 设备档案 / 插帧参数；FR-21 录制源
     var formatPreference: ((String) -> String?)?
@@ -249,7 +255,7 @@ final class PipelineCoordinator {
         planLabel = (interpolationMode == .adaptive && !plan.isPassthrough) ? "自适应 \(baseLabel)" : baseLabel
 
         let tPrep = MonotonicClock.now()
-        let backend = makeBackend(format: format, plan: plan)
+        let (backend, headroom) = makeBackend(format: format, plan: plan)
         let prepMs = (MonotonicClock.now() - tPrep) * 1000
         if prepMs > 50 { NSLog("FlowLight: backend prepare %.0f ms（%@）", prepMs, modeLabel) }
         if modeLabel.hasPrefix("直通") { planLabel = degradeLevel > 0 ? "直通（降级）" : "直通" }
@@ -263,7 +269,7 @@ final class PipelineCoordinator {
         if let detected = detectedSourceFPS, abs(detected - format.nominalFPS) / format.nominalFPS > 0.04 {
             planLabel += String(format: "（源 %.2ffps 实测）", detected)
         }
-        let sched = PresentationScheduler(plan: plan, backend: backend)
+        let sched = PresentationScheduler(plan: plan, backend: backend, headroom: headroom)
         scheduler = sched
         startTime = MonotonicClock.now()
         currentFormat = format
@@ -302,13 +308,16 @@ final class PipelineCoordinator {
             NSLog("FlowLight: source start failed \(error)")
         }
         NSLog("FlowLight: pipeline \(sourceLabel) | \(modeLabel) | \(planLabel) | display \(Int(displayHz))Hz")
+        ScreenPermissionDiagnostics.log(
+            "pipeline src=\(sourceLabel) mode=\(modeLabel) plan=\(planLabel) degrade=\(degradeLevel) delayMs=\(Int(sched.delay * 1000))")
         startAudio(videoDelay: sched.delay)
     }
 
-    private func makeBackend(format: VideoFormat, plan: RatePlan) -> InterpolationBackend {
+    /// 返回后端 + 首槽余量（按后端实测延迟，见 PhaseMath.metalFlowHeadroom）。
+    private func makeBackend(format: VideoFormat, plan: RatePlan) -> (InterpolationBackend, Double?) {
         if degradeLevel >= 3 {
             modeLabel = "直通（降级）"
-            return PassthroughBackend()
+            return (PassthroughBackend(), nil)
         }
         if !plan.isPassthrough {
             let integerM = plan.integerMultiplier
@@ -328,7 +337,7 @@ final class PipelineCoordinator {
                 do {
                     try b.prepare(cfg)
                     modeLabel = "LLFI \(m)×"
-                    return b
+                    return (b, PhaseMath.llfiHeadroom)
                 } catch {
                     NSLog("FlowLight: LLFI prepare failed: \(error)")
                 }
@@ -342,13 +351,13 @@ final class PipelineCoordinator {
                 try mf.prepare(cfg)
                 modeLabel = integerM != nil ? "MetalFlow \(m)×"
                     : String(format: "MetalFlow %.2f×", plan.ratio)
-                return mf
+                return (mf, PhaseMath.metalFlowHeadroom)
             } catch {
                 NSLog("FlowLight: MetalFlow prepare failed: \(error)")
             }
         }
         modeLabel = "直通"
-        return PassthroughBackend()
+        return (PassthroughBackend(), nil)
     }
 
     func nextFrame(forTarget target: Double) -> FramePacket? {
@@ -377,6 +386,31 @@ final class PipelineCoordinator {
     func watchdogTick() {
         guard let s = scheduler?.snapshot() else { return }
         let now = MonotonicClock.now()
+        if s.presented < lastLogPresented || s.droppedLate < lastLogDropped {
+            lastStatsLogAt = 0   // 管线重启计数清零，重置统计基线防 UInt64 下溢
+        }
+        if now - lastStatsLogAt >= 10, lastStatsLogAt > 0 {
+            let dt = now - lastStatsLogAt
+            let unique = s.submitted - s.duplicates
+            ScreenPermissionDiagnostics.log(String(
+                format: "stats in=%.1f out=%.1f dropped=%llu(+%llu trim=%llu head=%llu fail=%llu) skipped=%llu stale=%llu expired=%llu dup=%llu cut=%llu p50=%.1f p99=%.1f degrade=%d plan=%@",
+                Double(unique - lastLogUnique) / dt,
+                Double(s.presented - lastLogPresented) / dt,
+                s.droppedLate, s.droppedLate - lastLogDropped,
+                s.droppedTrim, s.droppedHead, s.droppedFailure,
+                s.skippedBacklog, s.staleSkipped, s.expiredRequests,
+                s.duplicates, s.sceneCuts, s.interpP50Ms, s.interpP99Ms,
+                degradeLevel, planLabel))
+            lastLogPresented = s.presented
+            lastLogDropped = s.droppedLate
+            lastLogUnique = unique
+            lastStatsLogAt = now
+        } else if lastStatsLogAt == 0 {
+            lastStatsLogAt = now
+            lastLogPresented = s.presented
+            lastLogDropped = s.droppedLate
+            lastLogUnique = s.submitted - s.duplicates
+        }
         // 真实源帧率与计划不符（如名义 30 实测 23.976）→ 按实测重规划一次。
         // 冷却 10 秒防内容帧率切换（预告片/正片）时反复重启管线。
         if s.detectedSourceFPS > 0, currentPlanSourceFPS > 0,
@@ -384,6 +418,8 @@ final class PipelineCoordinator {
            now - startTime > 4, now - lastRateReplanAt > 10 {
             NSLog("FlowLight: 源帧率实测 %.3ffps（计划 %.3f），按实测重规划",
                   s.detectedSourceFPS, currentPlanSourceFPS)
+            ScreenPermissionDiagnostics.log(
+                "rateReplan detected=\(s.detectedSourceFPS) plan=\(currentPlanSourceFPS)")
             detectedSourceFPS = s.detectedSourceFPS
             lastRateReplanAt = now
             watchdogRestart = true   // 保留 degradeLevel 与 detectedSourceFPS
@@ -397,6 +433,20 @@ final class PipelineCoordinator {
         lastDroppedLate = s.droppedLate
         lastSkippedBacklog = s.skippedBacklog
         let delta = DegradePolicy.badDelta(droppedDelta: dDrop, skippedDelta: dSkip)
+        // 自动恢复（2027-01-02）：旧看门狗只降不升，降到直通后永久不补帧。
+        // 降级后冷却 20 秒 + 连续 10 秒健康 → 升一级重试；直通必然健康，
+        // 会自动试回插帧。恢复也记 lastDegradeAt，防恢复后立刻被降级振荡。
+        if degradeLevel > 0,
+           recoveryGate.shouldRecover(badDelta: delta,
+                                      secondsSinceLastDegrade: now - lastDegradeAt) {
+            degradeLevel -= 1
+            lastDegradeAt = now
+            watchdogRestart = true
+            NSLog("FlowLight: watchdog → 自动恢复到 level %d", degradeLevel)
+            ScreenPermissionDiagnostics.log("watchdog recover level=\(degradeLevel)")
+            restartAction?()
+            return
+        }
         guard degradeLevel < 3, !currentPlanPassthrough else { return }
         if watchdogGate.shouldDegrade(lateDelta: delta,
                                       secondsSinceStart: now - startTime,
@@ -405,6 +455,8 @@ final class PipelineCoordinator {
             lastDegradeAt = now
             watchdogRestart = true
             NSLog("FlowLight: watchdog → 降级到 level %d（迟到 +%llu/s）", degradeLevel, delta)
+            ScreenPermissionDiagnostics.log(
+                "watchdog degrade level=\(degradeLevel) badDelta=\(delta) dropped=\(s.droppedLate) skipped=\(s.skippedBacklog) expired=\(s.expiredRequests) p50=\(s.interpP50Ms)")
             restartAction?()
         }
     }
@@ -442,7 +494,9 @@ final class PipelineCoordinator {
         st.metalFXFrames = metalFX
         st.audioOn = audio != nil
         st.notice = noticeLabel
-        st.presentLatencyMs = max(0, presentP50 - planDelayMs)
+        // 实际呈现延迟 p50（采集→呈现）。旧版报「超出计划延迟」且钳到 0，
+        // 插帧帧 hostTime 又是完成时刻，读数恒 0.0ms 误导（2027-01-02 截图）。
+        st.presentLatencyMs = presentP50
         st.cpuPercent = ProcessMetrics.cpuPercent()
         st.memoryMB = ProcessMetrics.footprintMB()
         if let s = scheduler?.snapshot() {
@@ -481,11 +535,11 @@ final class PipelineCoordinator {
         let inFPS = windowedInFPS
         let outFPS = windowedOutFPS
         let audioState = audio == nil ? "关" : "开"
-        let base = String(format: "%@\n%@ · %@ · 显示 %.0fHz · MetalFX %llu · 音频 %@\n入 %.0f / 出 %.0f fps · 插帧 p50 %.1fms · 丢 %llu · 重复 %llu\nGPU %.1fms · CPU %.0f%% · 内存 %.0fMB · 呈现延迟(超Δ) p50 %.1fms",
+        let base = String(format: "%@\n%@ · %@ · 显示 %.0fHz · MetalFX %llu · 音频 %@\n入 %.0f / 出 %.0f fps · 插帧 p50 %.1fms · 丢 %llu · 重复 %llu\nGPU %.1fms · CPU %.0f%% · 内存 %.0fMB · 呈现延迟 p50 %.1fms",
                           sourceLabel, modeLabel, planLabel, displayHz, metalFX, audioState,
                           inFPS, outFPS, s.interpP50Ms, s.droppedLate, s.repeated,
                           gpuMs, ProcessMetrics.cpuPercent(), ProcessMetrics.footprintMB(),
-                          max(0, presentP50 - planDelayMs))
+                          presentP50)
         var text = recorder == nil ? base : base + "\n" + recordingLine()
         if let notice = noticeLabel { text += "\n" + notice }
         return text

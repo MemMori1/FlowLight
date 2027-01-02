@@ -137,7 +137,10 @@ public final class LLFIBackend: InterpolationBackend {
                 }
                 var frames: [FramePacket] = []
                 for (i, t) in outPTS.enumerated() {
-                    frames.append(FramePacket(id: 0, pts: t, hostTime: MonotonicClock.nowNanos(),
+                    // hostTime 用相位对应的源时刻（呈现延迟读数口径同 MetalFlow）
+                    let hostTicks = req.previous.hostTime
+                        + UInt64(Double(req.current.hostTime &- req.previous.hostTime) * Double(phases[i]))
+                    frames.append(FramePacket(id: 0, pts: t, hostTime: hostTicks,
                                               format: req.current.format, buffer: req.outputs[i],
                                               flags: .interpolated))
                     _ = i

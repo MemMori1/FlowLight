@@ -277,3 +277,37 @@ final class PresentationSchedulerTests: XCTestCase {
         XCTAssertLessThanOrEqual(sched.snapshot().queued, 2)
     }
 }
+
+extension PresentationSchedulerTests {
+    func testPendingExpiryRecoversInterpolation() {
+        // 后端回调丢失：pending 过期回收后下一对恢复插帧（旧版永久跳过）
+        let plan = FrameRatePlanner.forced(sourceFPS: 30, displayHz: 160, multiplier: 2)
+        let backend = FakeBackend()
+        backend.holdCompletion = true
+        let sched = PresentationScheduler(plan: plan, backend: backend)
+        sched.submit(FakeBackend.makeFrame(id: 1, hostSeconds: 0, luma: 20))
+        sched.submit(FakeBackend.makeFrame(id: 2, hostSeconds: 1.0 / 30.0, luma: 32))
+        XCTAssertEqual(backend.submitCount, 1)
+        // 0.3 秒后（>250ms 过期阈值）新帧到达：回收丢失请求并恢复提交
+        backend.holdCompletion = false
+        sched.submit(FakeBackend.makeFrame(id: 3, hostSeconds: 0.3, luma: 44))
+        XCTAssertEqual(sched.snapshot().expiredRequests, 1)
+        XCTAssertEqual(backend.submitCount, 2)
+    }
+
+    func testHeadOfLineGraceDropsInterpPresentsSource() {
+        // 插帧槽没就绪只等半个输出间隔：2×30 插帧槽 0.05，
+        // target 0.062（晚 12ms > 宽限 8.3ms）应丢插帧槽呈现源帧，
+        // 不等旧 lateThreshold 25ms 把源帧堵在后面。
+        let plan = makePlan(30, 60)
+        let backend = FakeBackend()
+        backend.holdCompletion = true
+        let sched = PresentationScheduler(plan: plan, backend: backend)
+        sched.submit(FakeBackend.makeFrame(id: 1, hostSeconds: 0, luma: 16))
+        _ = sched.nextFrame(forTarget: 0)
+        sched.submit(FakeBackend.makeFrame(id: 2, hostSeconds: 1.0 / 30.0, luma: 24))
+        let r = sched.nextFrame(forTarget: 0.062)
+        XCTAssertEqual(sched.snapshot().droppedLate, 1)   // 插帧槽已丢，不堵队列
+        XCTAssertEqual(r?.id, 2)   // 源帧槽随即呈现（tolerance 内到期）
+    }
+}

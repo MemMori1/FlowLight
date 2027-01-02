@@ -186,7 +186,11 @@ public final class WindowCaptureSource: NSObject, CaptureSource, SCStreamOutput,
         let cfg = SCStreamConfiguration()
         cfg.width = format.width
         cfg.height = format.height
-        cfg.minimumFrameInterval = CMTime(value: 1, timescale: Int32(format.nominalFPS))
+        // 采集网格 60Hz（名义帧率仍 30 供初始计划）：24fps 内容以 30Hz 网格
+        // 投递时唯一帧相对内容网格迟到最多约 25ms，首槽余量被吃掉、插帧槽
+        // 周期性过期被丢（约等于重复帧率 6–9/s，2027-01-02 实测）。
+        // 60Hz 网格把交付抖动减半，重复帧由调度器识别丢弃。
+        cfg.minimumFrameInterval = CMTime(value: 1, timescale: 60)
         cfg.queueDepth = 4
         cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         cfg.showsCursor = false

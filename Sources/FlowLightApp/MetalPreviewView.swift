@@ -154,8 +154,15 @@ final class MetalPreviewView: NSView, CAMetalDisplayLinkDelegate {
 
         let link = CAMetalDisplayLink(metalLayer: metalLayer)
         link.delegate = self
-        // 160Hz 面板上若请求 60，系统会选 160/3≈53.3Hz 的档 → 60fps 输出被压到 53。
-        link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 120, preferred: 120)
+        // 帧率上限必须放开到面板原生：160Hz 面板上 maximum=120 时系统选
+        // 160/2=80Hz（甚至 160/3≈53Hz）档，90/120fps 输出被 tick 节拍压住、
+        // 槽位积压被跳/trim，看门狗误判后端跟不上而降级（2027-01-02 实测）。
+        // 同帧 tick 有 FrameKey 去重不重绘，tick 拉满成本可忽略。
+        // preferred 必须等于面板原生刷新率：写 240 超上限会被系统回退 60Hz
+        // （实测 out=60、stale=30/s），写 120 在 160Hz 面板选 80Hz 档。
+        let hz = Float(window?.screen?.maximumFramesPerSecond
+                       ?? NSScreen.main?.maximumFramesPerSecond ?? 60)
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: hz, preferred: hz)
         link.add(to: .main, forMode: .common)
         displayLink = link
     }

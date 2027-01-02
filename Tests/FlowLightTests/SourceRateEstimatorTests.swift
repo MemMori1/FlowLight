@@ -70,3 +70,17 @@ final class SourceRateEstimatorTests: XCTestCase {
         XCTAssertNil(SourceRateEstimator.snap(3))
     }
 }
+
+extension SourceRateEstimatorTests {
+    func testMeanIntervalOnQuantizedGrid() {
+        // 23.976fps 内容以 30Hz 网格投递：dt 33/66ms 交替，均值应 ≈41.7ms
+        var est = SourceRateEstimator()
+        for k in 0..<120 {
+            let t = (Double(k) * 30.0 / 23.976).rounded() / 30.0
+            est.feed(hostTime: t, isDuplicate: false)
+        }
+        let mean = est.meanInterval
+        XCTAssertNotNil(mean)
+        XCTAssertEqual(mean!, 1.0 / 23.976, accuracy: 0.002)
+    }
+}

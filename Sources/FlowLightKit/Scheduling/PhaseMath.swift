@@ -20,11 +20,25 @@ public enum PhaseMath {
     /// 音频同步走同一 delay，不会音画错位；
     /// 2× 及以下保持 Δ 不增加延迟（LLFI ~12ms、首槽余量够）。
     public static let highRatioHeadroom: Double = 0.032
-    public static func delay(sourceFPS: Double, ratio: Double) -> Double {
+    /// MetalFlow 首槽余量：大窗口源（3574×1498）实测插帧 p50 25.3ms，
+    /// 2× 时首槽距提交只有 Δ/2（24fps 源 = 20.8ms）< p50，插帧槽必然过期、
+    /// 堵队列连带丢源帧槽，出帧 48 目标只剩 35、看门狗再降级到直通
+    /// （2027-01-02 用户截图）。降级阶梯降倍率反而缩短首槽余量、加速恶化，
+    /// 故余量必须按后端实测延迟给、与倍率无关：MetalFlow 36ms、LLFI 16ms。
+    // 46ms = 后端 p99 约 32ms + 60Hz 采集网格交付抖动约 12ms + 余量。
+    public static let metalFlowHeadroom: Double = 0.046
+    public static let llfiHeadroom: Double = 0.016
+    public static func delay(sourceFPS: Double, ratio: Double,
+                             headroom: Double? = nil) -> Double {
         guard sourceFPS > 0 else { return 0 }
         let delta = 1.0 / sourceFPS
-        guard ratio > 2.05 else { return delta }
-        return delta + max(0, highRatioHeadroom - delta / ratio)
+        // 未指定后端余量时保持旧行为：仅高倍率补 32ms，2× 及以下 Δ。
+        guard let headroom else {
+            guard ratio > 2.05 else { return delta }
+            return delta + max(0, highRatioHeadroom - delta / ratio)
+        }
+        guard ratio > 1.05 else { return delta }
+        return delta + max(0, headroom - delta / ratio)
     }
 
     /// 给定源时间与相位，计算「输出槽位」的呈现时间（host 秒）。

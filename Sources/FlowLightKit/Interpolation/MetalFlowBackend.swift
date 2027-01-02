@@ -268,7 +268,12 @@ public final class MetalFlowBackend: InterpolationBackend {
 
         let tFlow = MonotonicClock.now()
         flowProcessor.process(parameters: params) { [weak self] _, err in
-            guard let self else { return }
+            // 弱引用已释放也必须回调失败：丢回调会让调度器 pending 永不清空、
+            // 此后每一对都跳过插帧（调度器另有过期回收兜底）。
+            guard let self else {
+                completion(.failure(.backendFailed(.metalFlow, -13, "backend released")))
+                return
+            }
             let flowMs = (MonotonicClock.now() - tFlow) * 1000
             self.finishInFlight()
             if let err = err as NSError? {
@@ -397,7 +402,11 @@ public final class MetalFlowBackend: InterpolationBackend {
             for (i, phase) in request.phases.enumerated() {
                 let t = CMTimeAdd(request.previous.pts,
                                   CMTimeMultiplyByFloat64(delta, multiplier: Double(phase)))
-                frames.append(FramePacket(id: 0, pts: t, hostTime: MonotonicClock.nowNanos(),
+                // hostTime 用相位对应的源时刻而非完成时刻：呈现延迟读数
+                // = 目标呈现 − hostTime，应等于计划延迟而非恒≈0。
+                let hostTicks = request.previous.hostTime
+                    + UInt64(Double(request.current.hostTime &- request.previous.hostTime) * Double(phase))
+                frames.append(FramePacket(id: 0, pts: t, hostTime: hostTicks,
                                           format: outFormat, buffer: request.outputs[i], flags: .interpolated))
             }
             completion(.success(InterpolationResult(frames: frames)))
@@ -490,7 +499,11 @@ public final class MetalFlowBackend: InterpolationBackend {
             var frames: [FramePacket] = []
             for (i, phase) in request.phases.enumerated() {
                 let t = CMTimeAdd(request.previous.pts, CMTimeMultiplyByFloat64(delta, multiplier: Double(phase)))
-                frames.append(FramePacket(id: 0, pts: t, hostTime: MonotonicClock.nowNanos(),
+                // hostTime 用相位对应的源时刻而非完成时刻：呈现延迟读数
+                // = 目标呈现 − hostTime，应等于计划延迟而非恒≈0。
+                let hostTicks = request.previous.hostTime
+                    + UInt64(Double(request.current.hostTime &- request.previous.hostTime) * Double(phase))
+                frames.append(FramePacket(id: 0, pts: t, hostTime: hostTicks,
                                           format: outFormat, buffer: request.outputs[i], flags: .interpolated))
             }
             completion(.success(InterpolationResult(frames: frames)))

@@ -10,6 +10,15 @@ public final class PresentationScheduler {
         public var presented: UInt64 = 0
         public var interpolated: UInt64 = 0
         public var droppedLate: UInt64 = 0
+        /// 后端回调丢失被过期回收的请求数（回收后恢复插帧，见 expirePendingLocked）。
+        public var expiredRequests: UInt64 = 0
+        /// 已有更新槽到期而跳过的过期槽数（呈现节拍跟不上输出时跳旧帧是正确行为，
+        /// 不计入 droppedLate、不触发看门狗降级）。
+        public var staleSkipped: UInt64 = 0
+        /// droppedLate 构成（排查用）：队列 trim / 队头宽限到期 / 后端失败。
+        public var droppedTrim: UInt64 = 0
+        public var droppedHead: UInt64 = 0
+        public var droppedFailure: UInt64 = 0
         /// 后端积压时主动跳过插帧的源帧对数（填上一帧保节拍，见 submit 防积压）。
         public var skippedBacklog: UInt64 = 0
         public var repeated: UInt64 = 0
@@ -51,7 +60,12 @@ public final class PresentationScheduler {
     /// 抖动尖峰（p99 40–48ms 实测）时若继续往 VT 顺序队列里塞，后续每对都排队等，
     /// 延迟级联放大、呈现停顿后连发（观感丢帧）。此时跳过本对插帧、填上一帧保节拍，
     /// 等后端排空再恢复——一次非插帧远好过一串迟到槽堵队列。
-    private var pendingRequests: Set<UInt64> = []
+    /// 在途请求 → 提交时刻（host 秒）。带时间戳是为了过期回收：
+    /// 后端回调一旦丢失（VT 不回调 / 弱引用提前释放），旧版 Set 永不清空，
+    /// backlog 恒真、此后每一对都跳过插帧 = 「补着补着突然不补了」且不自愈。
+    private var pendingRequests: [UInt64: Double] = [:]
+    /// 在途请求过期阈值：正常后端 p99 <50ms，250ms 还没回调即判定丢失。
+    public static let pendingExpirySeconds: Double = 0.25
     private var stats = Stats()
     private var interpSamples: [Double] = []
     /// 真实源帧率识别 + 理想时间网格（2027-01-02 90fps 不流畅修复）：
@@ -76,12 +90,15 @@ public final class PresentationScheduler {
     }
 
     public init(plan: RatePlan, backend: InterpolationBackend,
-                maxQueue: Int? = nil, tolerance: Double = 0.008) {
+                maxQueue: Int? = nil, tolerance: Double = 0.008,
+                headroom: Double? = nil) {
         self.plan = plan
         self.backend = backend
         self.maxQueue = max(2, maxQueue ?? Self.recommendedMaxQueue(plan: plan))
+        // headroom 按后端实测延迟给（MetalFlow 大源 p50 25ms）：2× 首槽余量
+        // 只有 Δ/2 时插帧必然过期堵队列（见 PhaseMath.metalFlowHeadroom）。
         self.delay = plan.isPassthrough ? 0
-            : PhaseMath.delay(sourceFPS: plan.sourceFPS, ratio: plan.ratio)
+            : PhaseMath.delay(sourceFPS: plan.sourceFPS, ratio: plan.ratio, headroom: headroom)
         self.outInterval = plan.targetFPS > 0 ? 1.0 / plan.targetFPS : 1.0 / 60.0
         self.lateThreshold = PhaseMath.lateThreshold(frameInterval: outInterval,
                                                       sourceFPS: plan.sourceFPS)
@@ -142,13 +159,23 @@ public final class PresentationScheduler {
                     intervalEMA = intervalEMA.map { $0 * 0.7 + dt * 0.3 } ?? dt
                 }
             }
-            let interval = intervalEMA ?? (plan.sourceFPS > 0 ? 1.0 / plan.sourceFPS : 1.0 / 30.0)
+            let planInterval = plan.sourceFPS > 0 ? 1.0 / plan.sourceFPS : 1.0 / 30.0
+            // 间隔优先用唯一帧窗口均值（见 SourceRateEstimator.meanInterval），
+            // 钳在计划间隔 [0.67, 1.5] 倍内防静态画面均值虚高。
+            let interval = rateEstimator.meanInterval.map {
+                min(max($0, planInterval * 0.67), planInterval * 1.5)
+            } ?? intervalEMA ?? planInterval
             var gridPrev = gridTime ?? t - interval
             var gridNext = gridPrev + interval
             if abs(t - gridNext) > interval * 0.75 {
                 // 源丢帧 / 暂停 / seek：重新锚定到真实时间，不追赶旧网格。
                 gridNext = t
                 gridPrev = t - interval
+            } else {
+                // 网格慢速对齐真实时间：均值间隔仍有小误差时漂移不累积，
+                // 5% 拉力对相位均匀性的影响远小于漂移吃余量的危害。
+                gridNext += (t - gridNext) * 0.05
+                gridPrev = gridNext - interval
             }
             gridTime = gridNext
             lastUniqueTime = t
@@ -159,6 +186,7 @@ public final class PresentationScheduler {
             // 否则 pairIndex 卡在第一对、永远不插帧。
             let phases = plan.isPassthrough ? [] : plan.phases(forPair: pairIndex)
             if !plan.isPassthrough { pairIndex += 1 }
+            expirePendingLocked(now: t)
             let backlog = !pendingRequests.isEmpty
             if backlog, !analysis.isSceneCut, !phases.isEmpty {
                 stats.skippedBacklog += 1
@@ -178,7 +206,7 @@ public final class PresentationScheduler {
                     let request = InterpolationRequest(previous: prevUnique, current: packet,
                                                        phases: phases, outputs: outs)
                     pending = (request, rid)
-                    pendingRequests.insert(rid)
+                    pendingRequests[rid] = t
                     queuedInterp = true
                 }
             }
@@ -229,7 +257,7 @@ public final class PresentationScheduler {
     private func complete(requestID: UInt64, result: Result<InterpolationResult, FLError>, start: Double) {
         let ms = (MonotonicClock.now() - start) * 1000
         lock.lock(); defer { lock.unlock() }
-        pendingRequests.remove(requestID)
+        pendingRequests.removeValue(forKey: requestID)
         switch result {
         case .success(let r):
             recordLatency(ms)
@@ -243,6 +271,7 @@ public final class PresentationScheduler {
         case .failure:
             queue.removeAll { $0.requestID == requestID && $0.frame == nil }
             stats.droppedLate += 1
+            stats.droppedFailure += 1
         }
     }
 
@@ -251,10 +280,33 @@ public final class PresentationScheduler {
         if interpSamples.count > 120 { interpSamples.removeFirst(interpSamples.count - 120) }
     }
 
+    /// 过期回收丢失回调的在途请求：删其未就绪插帧槽并解除 backlog，
+    /// 下一对立即恢复插帧。迟到的真回调之后到达时 complete 找不到槽、无害。
+    private func expirePendingLocked(now: Double) {
+        let expired = pendingRequests.filter { now - $0.value > Self.pendingExpirySeconds }
+        guard !expired.isEmpty else { return }
+        for (rid, _) in expired {
+            pendingRequests.removeValue(forKey: rid)
+            let before = queue.count
+            queue.removeAll { $0.requestID == rid && $0.frame == nil }
+            stats.droppedLate += UInt64(before - queue.count)
+            stats.expiredRequests += 1
+            NSLog("FlowLight: 插帧请求 %llu 回调丢失已过期回收，恢复插帧", rid)
+        }
+    }
+
     private func trimLocked() {
         while queue.count > maxQueue {
-            let s = queue.removeFirst()
-            if s.isInterpolated && s.frame == nil { stats.droppedLate += 1 }
+            // 优先丢未就绪的插帧槽，保源帧槽：旧版无条件丢队首，
+            // 队头被 nil 插帧槽堵住时源帧槽被静默 trim（不计数），
+            // 出帧从 48 掉到 35 还看不出丢在哪（2027-01-02 截图）。
+            if let idx = queue.firstIndex(where: { $0.isInterpolated && $0.frame == nil }) {
+                queue.remove(at: idx)
+            } else {
+                queue.removeFirst()
+            }
+            stats.droppedLate += 1
+            stats.droppedTrim += 1
         }
     }
 
@@ -263,9 +315,21 @@ public final class PresentationScheduler {
     /// 返回本次 display-link tick 应该呈现的帧；没有新帧时返回上一帧（并计入 repeated）。
     public func nextFrame(forTarget target: Double) -> FramePacket? {
         lock.lock(); defer { lock.unlock() }
+        expirePendingLocked(now: target)
         while let first = queue.first {
             if first.outputPTS > target + tolerance { break }
             if let f = first.frame {
+                // 首槽迟到超过一个完整输出间隔且更新槽已到期：跳过过期槽
+                // 直接呈现最新，不逐 tick 追赶旧帧。仅「下一槽也在 tolerance
+                // 内到期」不能跳——tolerance 8ms + 正常抖动会误丢 1/3 帧
+                // （实测 90fps 目标 out 只剩 60、stale 30/s）。
+                if queue.count > 1, queue[1].frame != nil,
+                   queue[1].outputPTS <= target + tolerance,
+                   target - first.outputPTS > outInterval {
+                    queue.removeFirst()
+                    stats.staleSkipped += 1
+                    continue
+                }
                 queue.removeFirst()
                 lastPresented = f
                 lastPresentedPTS = first.outputPTS
@@ -273,9 +337,14 @@ public final class PresentationScheduler {
                 if f.flags.contains(.interpolated) { stats.interpolated += 1 }
                 return f
             }
-            if target - first.outputPTS > lateThreshold {
+            // 队头阻塞限时：插帧槽没就绪只等半个输出间隔的宽限，
+            // 旧版等 lateThreshold（2×24fps 时 31ms）才丢，期间源帧槽
+            // 全堵在后面被 trim，出帧崩塌。宽限后丢插帧槽、源帧照常呈现。
+            let grace = min(lateThreshold, max(tolerance, outInterval * 0.5))
+            if target - first.outputPTS > grace {
                 queue.removeFirst()
                 stats.droppedLate += 1
+                stats.droppedHead += 1
                 continue
             }
             break

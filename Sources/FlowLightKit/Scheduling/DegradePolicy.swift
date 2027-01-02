@@ -65,3 +65,36 @@ public struct WatchdogGate: Sendable {
         return true
     }
 }
+
+
+/// 降级自动恢复门（2027-01-02）：旧看门狗只降不升，阶梯走到 3 级直通后
+/// 永久不补帧，用户只能手动重选源/模式（「补着补着突然不补了」）。
+/// 现在降级后先等冷却，再要求连续多秒健康（badDelta ≤1）才升一级；
+/// 直通时没有迟到丢帧、必然健康，会自动试回 2×；若仍跟不上，
+/// 看门狗会再降级，冷却保证不快速振荡重启。
+public struct RecoveryGate: Sendable {
+    public var cooldownSeconds: Double = 20
+    public var requiredHealthySeconds: Int = 10
+    public var maxBadPerSecond: UInt64 = 1
+    private var consecutiveHealthy = 0
+
+    public init() {}
+
+    /// 每秒调用一次。返回 true 表示现在应恢复一级（degradeLevel -= 1）。
+    /// - 参数 secondsSinceLastDegrade：距上次降级（或上次恢复）秒数，冷却期内不判。
+    public mutating func shouldRecover(badDelta: UInt64,
+                                       secondsSinceLastDegrade: Double) -> Bool {
+        guard secondsSinceLastDegrade >= cooldownSeconds else {
+            consecutiveHealthy = 0
+            return false
+        }
+        if badDelta <= maxBadPerSecond {
+            consecutiveHealthy += 1
+        } else {
+            consecutiveHealthy = 0
+        }
+        guard consecutiveHealthy >= requiredHealthySeconds else { return false }
+        consecutiveHealthy = 0
+        return true
+    }
+}
