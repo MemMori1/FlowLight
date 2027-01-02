@@ -75,11 +75,87 @@ public struct DisplaySettings: Codable, Sendable, Equatable {
     public init() {}
 }
 
+/// 全局热键绑定（Carbon keyCode + Carbon 修饰键位掩码 + 显示串）。
+public struct HotkeyBinding: Codable, Sendable, Equatable {
+    public var keyCode: Int
+    public var modifiers: Int   // Carbon: cmd 256 / shift 512 / option 2048 / control 4096
+    public var display: String
+    public init(keyCode: Int, modifiers: Int, display: String) {
+        self.keyCode = keyCode; self.modifiers = modifiers; self.display = display
+    }
+    private enum CodingKeys: String, CodingKey { case keyCode, modifiers, display }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        keyCode = try c.decodeIfPresent(Int.self, forKey: .keyCode) ?? 0
+        modifiers = try c.decodeIfPresent(Int.self, forKey: .modifiers) ?? 0
+        display = try c.decodeIfPresent(String.self, forKey: .display) ?? ""
+    }
+    public static let cmd = 256, shift = 512, option = 2048, control = 4096
+}
+
 public struct ShortcutSettings: Codable, Sendable, Equatable {
     public var toggle: String = "⌥⌘S"
     public var hud: String = "⌥⌘H"
     public var screenshot: String = "⌥⌘P"
+    /// 全局热键（后台可用）：action → 绑定。action: interp / record / screenshot / fullscreen
+    public var globalEnabled: Bool = true
+    public var bindings: [String: HotkeyBinding] = ShortcutSettings.defaultBindings
     public init() {}
+    public static let defaultBindings: [String: HotkeyBinding] = [
+        "interp": HotkeyBinding(keyCode: 34, modifiers: HotkeyBinding.option | HotkeyBinding.cmd, display: "⌥⌘I"),
+        "record": HotkeyBinding(keyCode: 15, modifiers: HotkeyBinding.option | HotkeyBinding.cmd, display: "⌥⌘R"),
+        "screenshot": HotkeyBinding(keyCode: 35, modifiers: HotkeyBinding.option | HotkeyBinding.cmd, display: "⌥⌘P"),
+        "fullscreen": HotkeyBinding(keyCode: 3, modifiers: HotkeyBinding.option | HotkeyBinding.cmd, display: "⌥⌘F"),
+    ]
+    private enum CodingKeys: String, CodingKey { case toggle, hud, screenshot, globalEnabled, bindings }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        toggle = try c.decodeIfPresent(String.self, forKey: .toggle) ?? "⌥⌘S"
+        hud = try c.decodeIfPresent(String.self, forKey: .hud) ?? "⌥⌘H"
+        screenshot = try c.decodeIfPresent(String.self, forKey: .screenshot) ?? "⌥⌘P"
+        globalEnabled = try c.decodeIfPresent(Bool.self, forKey: .globalEnabled) ?? true
+        bindings = try c.decodeIfPresent([String: HotkeyBinding].self, forKey: .bindings)
+            ?? ShortcutSettings.defaultBindings
+    }
+}
+
+/// 按源/应用的配置文件：选源自动套用（Infuse 电影一套、游戏一套）。
+public struct SourceProfile: Codable, Sendable, Equatable {
+    public var name: String = ""
+    public var interpolationMode: String = "auto"
+    public var metalFX: Bool = true
+    public var toneMapHDR: Bool = false
+    public var hdrWhiteNits: Double = 203
+    public var hdrPeakNits: Double = 1000
+    public var hdrExposure: Double = 1.0
+    public var codec: String = "hevc"
+    public var recordSource: String = "capture"
+    public var audioOffsetMs: Int = 0
+    public init() {}
+    private enum CodingKeys: String, CodingKey {
+        case name, interpolationMode, metalFX, toneMapHDR, hdrWhiteNits, hdrPeakNits,
+             hdrExposure, codec, recordSource, audioOffsetMs
+    }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        interpolationMode = try c.decodeIfPresent(String.self, forKey: .interpolationMode) ?? "auto"
+        metalFX = try c.decodeIfPresent(Bool.self, forKey: .metalFX) ?? true
+        toneMapHDR = try c.decodeIfPresent(Bool.self, forKey: .toneMapHDR) ?? false
+        hdrWhiteNits = try c.decodeIfPresent(Double.self, forKey: .hdrWhiteNits) ?? 203
+        hdrPeakNits = try c.decodeIfPresent(Double.self, forKey: .hdrPeakNits) ?? 1000
+        hdrExposure = try c.decodeIfPresent(Double.self, forKey: .hdrExposure) ?? 1.0
+        codec = try c.decodeIfPresent(String.self, forKey: .codec) ?? "hevc"
+        recordSource = try c.decodeIfPresent(String.self, forKey: .recordSource) ?? "capture"
+        audioOffsetMs = try c.decodeIfPresent(Int.self, forKey: .audioOffsetMs) ?? 0
+    }
+    /// 配置文件键：窗口源按应用名（同应用不同窗口共用一套），其余按源 id。
+    public static func key(sourceID: String, appName: String?) -> String {
+        if sourceID.hasPrefix("window:"), let app = appName, !app.isEmpty {
+            return "window-app:" + app.lowercased()
+        }
+        return sourceID
+    }
 }
 
 public struct AdvancedSettings: Codable, Sendable, Equatable {
@@ -102,8 +178,34 @@ public struct AppSettings: Codable, Sendable, Equatable {
     public var advanced = AdvancedSettings()
     /// FR-14：按设备记住上次用的格式（deviceID → VideoFormat.label）
     public var deviceProfiles: [String: String] = [:]
+    /// 按源/应用配置文件（profileKey → SourceProfile），选源自动套用
+    public var sourceProfiles: [String: SourceProfile] = [:]
+    public var profileAutoApply: Bool = true
 
     public init() {}
+
+    // 逐字段 decodeIfPresent：新字段缺失（旧 settings.json）用默认，不丢整份设置
+    private enum CodingKeys: String, CodingKey {
+        case schemaVersion, showHUD, preferHDR, hdr, interpolation, upscale, audio,
+             recording, display, shortcuts, advanced, deviceProfiles, sourceProfiles, profileAutoApply
+    }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
+        showHUD = try c.decodeIfPresent(Bool.self, forKey: .showHUD) ?? true
+        preferHDR = try c.decodeIfPresent(Bool.self, forKey: .preferHDR) ?? false
+        hdr = try c.decodeIfPresent(HDRSettings.self, forKey: .hdr) ?? HDRSettings()
+        interpolation = try c.decodeIfPresent(InterpolationSettings.self, forKey: .interpolation) ?? InterpolationSettings()
+        upscale = try c.decodeIfPresent(UpscaleSettings.self, forKey: .upscale) ?? UpscaleSettings()
+        audio = try c.decodeIfPresent(AudioSettings.self, forKey: .audio) ?? AudioSettings()
+        recording = try c.decodeIfPresent(RecordingSettings.self, forKey: .recording) ?? RecordingSettings()
+        display = try c.decodeIfPresent(DisplaySettings.self, forKey: .display) ?? DisplaySettings()
+        shortcuts = try c.decodeIfPresent(ShortcutSettings.self, forKey: .shortcuts) ?? ShortcutSettings()
+        advanced = try c.decodeIfPresent(AdvancedSettings.self, forKey: .advanced) ?? AdvancedSettings()
+        deviceProfiles = try c.decodeIfPresent([String: String].self, forKey: .deviceProfiles) ?? [:]
+        sourceProfiles = try c.decodeIfPresent([String: SourceProfile].self, forKey: .sourceProfiles) ?? [:]
+        profileAutoApply = try c.decodeIfPresent(Bool.self, forKey: .profileAutoApply) ?? true
+    }
 
     public static let `default` = AppSettings()
 

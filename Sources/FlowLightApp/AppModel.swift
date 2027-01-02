@@ -1,3 +1,4 @@
+import FlowLightKit
 import Foundation
 import SwiftUI
 
@@ -63,7 +64,8 @@ final class AppModel: ObservableObject {
     @Published var stats = PipelineStats()
     @Published var statusLine: String = ""
     @Published var isRecording: Bool = false
-    @Published var showHUD: Bool = true
+    @Published var showHUD: Bool = true { didSet { if !suppress { onShowHUD?(showHUD) } } }
+    var onShowHUD: ((Bool) -> Void)?
     /// 是否检测到 HDMI 采集卡（无卡时侧栏显示引导卡）
     @Published var hasCaptureCard: Bool = false
     /// 当前呈现链路（SDR bgra8 / HDR 线性 rgba16Float · MetalFX / 色调映射…）
@@ -111,6 +113,38 @@ final class AppModel: ObservableObject {
     var onSelfCheck: (() -> Void)?
     var onToggleFullscreen: (() -> Void)?
     @Published var isFullscreen = false
+
+    // 设置中心 / 配置文件 / 全局热键
+    @Published var preferHDR: Bool = false {
+        didSet { if !suppress { onPreferHDR?(preferHDR) } }
+    }
+    @Published var audioEnabled: Bool = true {
+        didSet { if !suppress { onAudioEnabled?(audioEnabled) } }
+    }
+    @Published var recordBitrate: Int = 60 {
+        didSet { if !suppress { onRecordBitrate?(recordBitrate) } }
+    }
+    @Published var profileAutoApply: Bool = true {
+        didSet { if !suppress { onProfileAutoApply?(profileAutoApply) } }
+    }
+    @Published var profiles: [(key: String, profile: SourceProfile)] = []
+    @Published var currentProfileKey: String = ""
+    @Published var currentProfileName: String = ""
+    @Published var globalHotkeysEnabled: Bool = true {
+        didSet { if !suppress { onGlobalHotkeysEnabled?(globalHotkeysEnabled) } }
+    }
+    @Published var hotkeyBindings: [String: HotkeyBinding] = ShortcutSettings.defaultBindings
+    @Published var hotkeyStatus: String = ""
+    var onPreferHDR: ((Bool) -> Void)?
+    var onAudioEnabled: ((Bool) -> Void)?
+    var onRecordBitrate: ((Int) -> Void)?
+    var onProfileAutoApply: ((Bool) -> Void)?
+    var onProfileSaveCurrent: (() -> Void)?
+    var onProfileDelete: ((String) -> Void)?
+    var onProfileApply: ((String) -> Void)?
+    var onGlobalHotkeysEnabled: ((Bool) -> Void)?
+    var onHotkeyChange: ((String, HotkeyBinding?) -> Void)?
+    var onOpenSettings: (() -> Void)?
 
     /// 程序化赋值时不触发回调。
     var suppress = false

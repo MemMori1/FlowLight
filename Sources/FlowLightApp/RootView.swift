@@ -567,6 +567,16 @@ private struct ControlPanel: View {
                     .accessibilityLabel("运行能力自检")
                     Text("首次约 40 秒，之后走缓存。")
                         .font(FL.Font.caption).foregroundStyle(FL.textTertiary)
+                    Button {
+                        model.onOpenSettings?()
+                    } label: {
+                        Label("设置…（⌘,）", systemImage: "gearshape")
+                            .font(FL.Font.bodyMedium)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 32)
+                    }
+                    .buttonStyle(.glass)
+                    .accessibilityLabel("打开设置")
                 }
             }
             .padding(FL.Space.xl)

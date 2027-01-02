@@ -88,3 +88,30 @@ final class SettingsTests: XCTestCase {
         XCTAssertEqual(AppSettings.load(from: url), AppSettings.default)
     }
 }
+
+extension SettingsTests {
+    func testProfilesAndHotkeysRoundTrip() throws {
+        var s = AppSettings.default
+        var prof = SourceProfile()
+        prof.name = "Infuse"; prof.interpolationMode = "x3"; prof.metalFX = false
+        s.sourceProfiles["window-app:infuse"] = prof
+        s.shortcuts.bindings["record"] = HotkeyBinding(keyCode: 15, modifiers: 2304, display: "⌥⌘R")
+        let back = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(s))
+        XCTAssertEqual(back, s)
+        XCTAssertEqual(back.sourceProfiles["window-app:infuse"]?.interpolationMode, "x3")
+    }
+    func testOldJSONGetsProfileAndHotkeyDefaults() throws {
+        let json = #"{"schemaVersion":1,"showHUD":true,"shortcuts":{"toggle":"⌥⌘S"}}"#
+        let s = try JSONDecoder().decode(AppSettings.self, from: Data(json.utf8))
+        XCTAssertTrue(s.sourceProfiles.isEmpty)
+        XCTAssertTrue(s.profileAutoApply)
+        XCTAssertTrue(s.shortcuts.globalEnabled)
+        XCTAssertEqual(s.shortcuts.bindings["interp"]?.display, "⌥⌘I")
+        XCTAssertEqual(s.shortcuts.bindings.count, 4)
+    }
+    func testProfileKeyByApp() {
+        XCTAssertEqual(SourceProfile.key(sourceID: "window:42", appName: "Infuse"), "window-app:infuse")
+        XCTAssertEqual(SourceProfile.key(sourceID: "uvc:abc", appName: nil), "uvc:abc")
+        XCTAssertEqual(SourceProfile.key(sourceID: "test:1080", appName: nil), "test:1080")
+    }
+}

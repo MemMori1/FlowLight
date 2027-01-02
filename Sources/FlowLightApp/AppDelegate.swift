@@ -32,6 +32,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var smokeWindowSelectDone = false
     private var lastCapabilityJSON: Data?
     private var pipWindow: NSWindow?
+    private var settingsWindow: NSWindow?
+    private var profileKeyBySourceID: [String: String] = [:]
+    private var profileNameBySourceID: [String: String] = [:]
+    private var applyingProfile = false
+    private var lastInterpBeforeOff = "auto" 
     private var settings = AppSettings.default
     // 同空间沉浸式全屏状态（不用原生全屏空间，防源窗口离屏节流）
     private var immersiveFullscreen = false
@@ -92,7 +97,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             model.hdrWhiteNits = settings.hdr.whiteNits
             model.hdrPeakNits = settings.hdr.peakNits
             model.hdrExposure = settings.hdr.exposure
+            model.preferHDR = settings.preferHDR
+            model.audioEnabled = settings.audio.enabled
+            model.recordBitrate = settings.recording.bitrateMbps
+            model.profileAutoApply = settings.profileAutoApply
+            model.globalHotkeysEnabled = settings.shortcuts.globalEnabled
+            model.hotkeyBindings = self.settings.shortcuts.bindings
+            model.appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? model.appVersion
         }
+        refreshProfilesModel()
         // 冒烟覆盖：FL_HDR_WHITE / FL_HDR_PEAK / FL_HDR_EXPOSURE / FL_TONEMAP=1
         let env0 = ProcessInfo.processInfo.environment
         if let v = env0["FL_HDR_WHITE"], let d = Double(v) { model.setWithoutCallbacks { model.hdrWhiteNits = d } }
@@ -111,7 +124,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         coordinator = PipelineCoordinator()
         preview.useMetalFX = settings.upscale.enabled
         coordinator.recordingCodec = Self.recorderCodec(settings.recording.codec)
+        coordinator.audioEnabled = settings.audio.enabled
+        coordinator.recordingBitrateMbps = settings.recording.bitrateMbps
         applySettingsToCoordinator()
+        registerGlobalHotkeys()
         // 冒烟覆盖：FL_INTERP=auto|adaptive|off|x2|x3|x4 启动即切插帧模式（不落盘，见 saveSettings）
         if let raw = ProcessInfo.processInfo.environment["FL_INTERP"],
            let m = PipelineCoordinator.InterpolationMode(rawValue: raw) {
@@ -228,10 +244,168 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.onScreenshot = { [weak self] in self?.screenshot() }
         model.onSelfCheck = { [weak self] in self?.runSelfCheck() }
         model.onToggleFullscreen = { [weak self] in self?.toggleFullScreen() }
+        model.onShowHUD = { [weak self] _ in self?.saveSettings() }
+        model.onPreferHDR = { [weak self] on in
+            self?.coordinator.preferHDR = on
+            self?.saveSettings()
+        }
+        model.onAudioEnabled = { [weak self] on in
+            self?.coordinator.audioEnabled = on
+            self?.saveSettings()
+        }
+        model.onRecordBitrate = { [weak self] v in
+            self?.coordinator.recordingBitrateMbps = v
+            self?.saveSettings()
+        }
+        model.onProfileAutoApply = { [weak self] _ in self?.saveSettings() }
+        model.onProfileSaveCurrent = { [weak self] in self?.saveCurrentProfile() }
+        model.onProfileDelete = { [weak self] key in
+            self?.settings.sourceProfiles.removeValue(forKey: key)
+            self?.saveSettings()
+            self?.refreshProfilesModel()
+        }
+        model.onProfileApply = { [weak self] key in
+            guard let self, let prof = settings.sourceProfiles[key] else { return }
+            applyProfile(prof)
+        }
+        model.onGlobalHotkeysEnabled = { [weak self] _ in
+            self?.saveSettings()
+            self?.registerGlobalHotkeys()
+        }
+        model.onHotkeyChange = { [weak self] action, binding in
+            guard let self else { return }
+            if let binding { settings.shortcuts.bindings[action] = binding }
+            else { settings.shortcuts.bindings.removeValue(forKey: action) }
+            let bindings = settings.shortcuts.bindings
+            model.setWithoutCallbacks { self.model.hotkeyBindings = bindings }
+            saveSettings()
+            registerGlobalHotkeys()
+        }
+        model.onOpenSettings = { [weak self] in self?.openSettings() }
+    }
+
+    // MARK: - 设置中心 / 配置文件 / 全局热键
+
+    @objc private func openSettings() {
+        if let w = settingsWindow {
+            w.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 620, height: 460),
+                         styleMask: [.titled, .closable, .fullSizeContentView],
+                         backing: .buffered, defer: false)
+        w.title = "FlowLight 设置"
+        w.isReleasedWhenClosed = false
+        w.contentView = NSHostingView(rootView: SettingsView(model: model))
+        w.center()
+        settingsWindow = w
+        w.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func refreshProfilesModel() {
+        model.profiles = settings.sourceProfiles
+            .map { (key: $0.key, profile: $0.value) }
+            .sorted { $0.profile.name < $1.profile.name }
+        model.currentProfileKey = profileKeyBySourceID[selectedSourceID] ?? ""
+        model.currentProfileName = profileNameBySourceID[selectedSourceID] ?? ""
+    }
+
+    private func currentProfileFromModel(name: String) -> SourceProfile {
+        var prof = SourceProfile()
+        prof.name = name
+        prof.interpolationMode = model.interpolationMode
+        prof.metalFX = model.metalFX
+        prof.toneMapHDR = model.toneMapHDR
+        prof.hdrWhiteNits = model.hdrWhiteNits
+        prof.hdrPeakNits = model.hdrPeakNits
+        prof.hdrExposure = model.hdrExposure
+        prof.codec = model.codec
+        prof.recordSource = model.recordSource
+        prof.audioOffsetMs = model.audioOffset
+        return prof
+    }
+
+    private func saveCurrentProfile() {
+        guard let key = profileKeyBySourceID[selectedSourceID] else { return }
+        let name = profileNameBySourceID[selectedSourceID] ?? key
+        settings.sourceProfiles[key] = currentProfileFromModel(name: name)
+        saveSettings()
+        refreshProfilesModel()
+        NSLog("FlowLight: 配置文件已存 %@ (%@)", name, key)
+    }
+
+    /// 用户改参数时自动记到当前源的配置（已有配置才更新，不凭空建）。
+    private func updateCurrentProfileIfExists() {
+        guard !applyingProfile,
+              ProcessInfo.processInfo.environment["FL_INTERP"] == nil,
+              let key = profileKeyBySourceID[selectedSourceID],
+              settings.sourceProfiles[key] != nil else { return }
+        let name = profileNameBySourceID[selectedSourceID] ?? settings.sourceProfiles[key]?.name ?? key
+        settings.sourceProfiles[key] = currentProfileFromModel(name: name)
+        refreshProfilesModel()
+    }
+
+    private func applyProfile(_ prof: SourceProfile) {
+        applyingProfile = true
+        defer { applyingProfile = false }
+        // 经 model 回调真生效（插帧重启管线、超分/HDR 同步 preview、落盘）
+        if model.interpolationMode != prof.interpolationMode { model.interpolationMode = prof.interpolationMode }
+        if model.metalFX != prof.metalFX { model.metalFX = prof.metalFX }
+        model.setWithoutCallbacks {
+            model.toneMapHDR = prof.toneMapHDR
+            model.hdrWhiteNits = prof.hdrWhiteNits
+            model.hdrPeakNits = prof.hdrPeakNits
+            model.hdrExposure = prof.hdrExposure
+        }
+        preview.toneMapHDR = model.toneMapHDR
+        preview.toneMapWhiteNits = Float(model.hdrWhiteNits)
+        preview.toneMapExposure = Float(model.hdrExposure)
+        preview.hdrPeakNits = Float(model.hdrPeakNits)
+        preview.invalidate()
+        if model.codec != prof.codec { model.codec = prof.codec }
+        if model.recordSource != prof.recordSource { model.recordSource = prof.recordSource }
+        if model.audioOffset != prof.audioOffsetMs { model.audioOffset = prof.audioOffsetMs }
+        saveSettings()
+        NSLog("FlowLight: 套用配置文件 %@ 插帧=%@", prof.name, prof.interpolationMode)
+    }
+
+    private func registerGlobalHotkeys() {
+        GlobalHotkeys.shared.onAction = { [weak self] action in
+            guard let self else { return }
+            switch action {
+            case "interp": toggleInterpolation()
+            case "record": toggleRecording()
+            case "screenshot": screenshot()
+            case "fullscreen": toggleFullScreen()
+            default: break
+            }
+        }
+        let failed = GlobalHotkeys.shared.register(bindings: settings.shortcuts.bindings,
+                                                   enabled: settings.shortcuts.globalEnabled)
+        let names = ["interp": "切换插帧", "record": "录制", "screenshot": "截图", "fullscreen": "全屏"]
+        model.hotkeyStatus = failed.isEmpty ? "" :
+            "这些热键被其他 App 占用，注册失败：" + failed.map { names[$0] ?? $0 }.joined(separator: "、")
+    }
+
+    private func toggleInterpolation() {
+        if model.interpolationMode == "off" {
+            model.interpolationMode = lastInterpBeforeOff
+        } else {
+            lastInterpBeforeOff = model.interpolationMode
+            model.interpolationMode = "off"
+        }
     }
 
     private func selectSource(_ id: String) {
         selectedSourceID = id
+        refreshProfilesModel()
+        if settings.profileAutoApply,
+           let key = profileKeyBySourceID[id],
+           let prof = settings.sourceProfiles[key] {
+            applyProfile(prof)
+        }
         if id == "test:1080" { coordinator.selectTestPattern(.p1080) }
         else if id == "test:720" { coordinator.selectTestPattern(.p720) }
         else if id == "test:4k" { coordinator.selectTestPattern(.p4k) }
@@ -288,6 +462,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         items.append(SourceItem(id: "test:720", title: "测试图案 720p30", subtitle: "NV12 · MetalFX 放大", kind: .test))
         items.append(SourceItem(id: "test:4k", title: "测试图案 4K30", subtitle: "NV12 · MetalFlow 2×", kind: .test))
         items.append(SourceItem(id: "test:hdr", title: "测试图案 1080p30 HDR", subtitle: "P010 · 渐变+50–4000nit 高光块", kind: .test))
+        // 配置文件键：窗口按应用名、采集卡按设备、屏幕/测试按源 id
+        profileKeyBySourceID = [:]
+        profileNameBySourceID = [:]
+        for item in items {
+            let appName: String?
+            if item.kind == .window, item.id != "window:permission" {
+                appName = item.title.components(separatedBy: " · ").first
+            } else { appName = nil }
+            profileKeyBySourceID[item.id] = SourceProfile.key(sourceID: item.id, appName: appName)
+            profileNameBySourceID[item.id] = appName ?? item.title
+        }
+        refreshProfilesModel()
         model.setWithoutCallbacks {
             model.sources = items
             model.selectedID = selectedSourceID
@@ -416,7 +602,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let appItem = NSMenuItem()
         main.addItem(appItem)
         let appMenu = NSMenu()
-        appMenu.addItem(withTitle: "关于 FlowLight", action: nil, keyEquivalent: "")
+        let about = NSMenuItem(title: "关于 FlowLight", action: #selector(openSettings), keyEquivalent: "")
+        about.target = self
+        appMenu.addItem(about)
+        appMenu.addItem(.separator())
+        let prefs = NSMenuItem(title: "设置…", action: #selector(openSettings), keyEquivalent: ",")
+        prefs.target = self
+        appMenu.addItem(prefs)
         appMenu.addItem(.separator())
         let quit = NSMenuItem(title: "退出 FlowLight", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appMenu.addItem(quit)
@@ -557,6 +749,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         settings.hdr.whiteNits = model.hdrWhiteNits
         settings.hdr.peakNits = model.hdrPeakNits
         settings.hdr.exposure = model.hdrExposure
+        settings.preferHDR = model.preferHDR
+        settings.audio.enabled = model.audioEnabled
+        settings.recording.bitrateMbps = model.recordBitrate
+        settings.profileAutoApply = model.profileAutoApply
+        settings.shortcuts.globalEnabled = model.globalHotkeysEnabled
+        updateCurrentProfileIfExists()
         try? settings.save(to: settingsURL)
     }
 
